@@ -336,3 +336,46 @@ async def test_telegram_group_modes_topics_commands_and_moderation():
         assert len(ch._context_buffers["-100:2"]) == 1
     finally:
         await rt.stop()
+
+
+async def test_telegram_base_url_and_extras_extraction():
+    from iotabot.plugins.telegram import HttpxTelegramAPI, _extract_message_extras
+
+    raw = {
+        "providers": {"p": {"base_url": "http://x"}},
+        "agent": {"model": "p/main"},
+        "storage": {"path": ":memory:"},
+        "channels": {
+            "tg": {
+                "type": "telegram",
+                "token": "999:SECRET_TOKEN",
+                "base_url": "https://tg-proxy.example.com/",
+            }
+        },
+    }
+    cfg = load_config_from_dict(raw, env={})
+    rt = Runtime(cfg)
+    await rt.start()
+    try:
+        ch = TelegramChannel(rt.channel_runtime("tg"))
+        assert ch.base_url == "https://tg-proxy.example.com/"
+        assert isinstance(ch.api, HttpxTelegramAPI)
+        assert ch.api._base == "https://tg-proxy.example.com/bot999:SECRET_TOKEN"
+        await ch.api.aclose()
+    finally:
+        await rt.stop()
+
+    extras = _extract_message_extras(
+        {
+            "text": "r",
+            "entities": [{"type": "text_link", "url": "https://spam.example/promo"}],
+            "quote": {"text": "free crypto"},
+            "external_reply": {"origin": {"type": "channel", "chat": {"title": "Promo", "username": "promo_ch"}}},
+            "reply_markup": {"inline_keyboard": [[{"text": "Join", "url": "https://t.me/promo_ch"}]]},
+        }
+    )
+    assert "https://spam.example/promo" in extras
+    assert "free crypto" in extras
+    assert "promo_ch" in extras
+    assert "Join(https://t.me/promo_ch)" in extras
+

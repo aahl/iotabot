@@ -27,6 +27,9 @@ def _configure_logging(*, stderr_only: bool = False) -> None:
         stream=sys.stderr,
         force=True,
     )
+    # Prevent httpx from logging full request URLs that may embed Telegram bot tokens
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 async def _run_serve(config_path: str) -> None:

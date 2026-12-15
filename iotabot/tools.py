@@ -575,7 +575,8 @@ class ToolRegistry:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            raise ToolError(f"Tool execution failed: {exc}", code="execution_error") from exc
+            detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            raise ToolError(f"Tool execution failed: {detail}", code="execution_error") from exc
 
         return result, sanitized_args
 
