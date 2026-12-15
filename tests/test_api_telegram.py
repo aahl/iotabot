@@ -1,0 +1,338 @@
+import asyncio
+import json
+from typing import Any
+import httpx
+import pytest
+
+from iotabot.config import load_config_from_dict
+from iotabot.http_server import build_asgi_app
+from iotabot.llm import LLMResponse, LLMUsage, ToolCallSpec
+from iotabot.plugin_manager import PluginManager
+from iotabot.plugins.telegram import TelegramChannel
+from iotabot.runtime import Runtime
+from iotabot.tools import RegisteredTool, ToolScope
+
+
+class FakeLLM:
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls: list[dict[str, Any]] = []
+
+    async def complete(
+        self,
+        *,
+        provider,
+        model,
+        messages,
+        tools=None,
+        temperature=None,
+        max_tokens=None,
+        stream=False,
+        on_text_delta=None,
+        on_retry=None,
+        cancel_event=None,
+    ) -> LLMResponse:
+        rec = {"model": model, "messages": messages, "tools": tools, "stream": stream}
+        self.calls.append(rec)
+        resp = await self.handler(rec)
+        if stream and on_text_delta and resp.content:
+            await on_text_delta(resp.content)
+        return resp
+
+
+class FakeTelegramAPI:
+    def __init__(self, bot_id: int = 100, bot_username: str = "mybot"):
+        self.bot_id = bot_id
+        self.bot_username = bot_username
+        self.sent: list[dict[str, Any]] = []
+        self.deleted: list[tuple[int | str, int]] = []
+        self.members: dict[tuple[int | str, int], dict[str, Any]] = {}
+
+    async def get_me(self) -> dict[str, Any]:
+        return {"id": self.bot_id, "username": self.bot_username}
+
+    async def get_updates(self, *, offset=None, timeout=25):
+        return []
+
+    async def send_message(
+        self,
+        *,
+        chat_id,
+        text,
+        message_thread_id=None,
+        reply_to_message_id=None,
+        disable_notification=False,
+    ):
+        entry = {
+            "chat_id": chat_id,
+            "text": text,
+            "message_thread_id": message_thread_id,
+            "reply_to_message_id": reply_to_message_id,
+        }
+        self.sent.append(entry)
+        return {"message_id": len(self.sent) + 1000}
+
+    async def delete_message(self, *, chat_id, message_id):
+        self.deleted.append((chat_id, message_id))
+        return True
+
+    async def get_chat_member(self, *, chat_id, user_id):
+        if user_id == self.bot_id:
+            return {"status": "administrator", "can_delete_messages": True}
+        return self.members.get((chat_id, user_id), {"status": "member"})
+
+    async def aclose(self):
+        pass
+
+
+async def test_openai_http_api_routing_and_streaming():
+    raw = {
+        "providers": {"p": {"base_url": "http://x"}},
+        "agent": {"model": "p/main"},
+        "storage": {"path": ":memory:"},
+        "channels": {
+            "api_full": {
+                "type": "api",
+                "api_keys": ["k-full"],
+                "model_name": "iotabot",
+                "include": ["demo.*"],
+            },
+            "api_ro": {
+                "type": "api",
+                "api_keys": ["k-ro"],
+                "model_name": "iotabot-ro",
+                "include": [],
+            },
+        },
+    }
+    cfg = load_config_from_dict(raw, env={})
+
+    async def llm_handler(rec):
+        tool_names = [t["function"]["name"] for t in (rec["tools"] or [])]
+        return LLMResponse(content=f"tools={tool_names}", usage=LLMUsage(5, 3, 8, True))
+
+    rt = Runtime(cfg, llm_client=FakeLLM(llm_handler))
+    await rt.start()
+    try:
+        pm = PluginManager(rt)
+        pm.discover_and_register()
+        rt.registry.register_source("demo", owner="test")
+        rt.registry.register_tool(
+            RegisteredTool(
+                source="demo",
+                name="notify",
+                description="Notify",
+                input_schema={"type": "object"},
+                handler=lambda a, c: asyncio.sleep(0, result="ok"),
+                scope=ToolScope.GLOBAL_PLUGIN,
+            )
+        )
+        app = build_asgi_app(pm)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.get("/health")).status_code == 200
+            assert (await client.get("/v1/models")).status_code == 401
+
+            m_resp = await client.get("/v1/models", headers={"Authorization": "Bearer k-full"})
+            assert m_resp.status_code == 200
+            assert m_resp.json()["data"][0]["id"] == "iotabot"
+
+            # Wrong model name rejected
+            bad_m = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer k-ro"},
+                json={"model": "iotabot", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert bad_m.status_code == 400
+
+            # Unsupported param 'tools' rejected
+            bad_p = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer k-full"},
+                json={"model": "iotabot", "messages": [{"role": "user", "content": "hi"}], "tools": []},
+            )
+            assert bad_p.status_code == 400
+
+            # Key-isolated tool visibility
+            r_full = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer k-full"},
+                json={"model": "iotabot", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert r_full.status_code == 200
+            assert "demo__notify" in r_full.json()["choices"][0]["message"]["content"]
+
+            r_ro = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer k-ro"},
+                json={"model": "iotabot-ro", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert r_ro.status_code == 200
+            assert "demo__notify" not in r_ro.json()["choices"][0]["message"]["content"]
+
+            # SSE streaming
+            r_sse = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer k-ro"},
+                json={"model": "iotabot-ro", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+            )
+            assert r_sse.status_code == 200
+            assert "data: [DONE]" in r_sse.text
+            assert "chat.completion.chunk" in r_sse.text
+    finally:
+        await rt.stop()
+
+
+async def test_telegram_group_modes_topics_commands_and_moderation():
+    raw = {
+        "providers": {"p": {"base_url": "http://x"}},
+        "agent": {"model": "p/main", "fast_model": "p/fast"},
+        "storage": {"path": ":memory:"},
+        "channels": {
+            "community": {
+                "type": "telegram",
+                "token": "fake",
+                "admin_ids": ["900"],
+                "session_by": "thread_id",
+                "group_mode": "context",
+                "auto_reply": False,
+                "include": ["channel.reply_message", "channel.delete_message"],
+                "system_prompt": "Delete unsolicited crypto scams only.",
+                "max_deletions_per_run": 1,
+            }
+        },
+    }
+    cfg = load_config_from_dict(raw, env={})
+
+    review_requests: list[dict[str, Any]] = []
+    review_decision = {"delete": True, "reason": "clear scam"}
+    llm_mode = {"action": "silent"}
+
+    async def llm_handler(rec):
+        if rec["model"] == "fast":
+            review_requests.append(rec)
+            return LLMResponse(content=json.dumps(review_decision))
+        if llm_mode["action"] == "delete_parallel":
+            llm_mode["action"] = "done"
+            return LLMResponse(
+                tool_calls=[
+                    ToolCallSpec(id="d1", name="community__delete_message", arguments_json='{"message_id": 11}'),
+                    ToolCallSpec(id="d2", name="community__delete_message", arguments_json='{"message_id": 12}'),
+                    ToolCallSpec(id="d3", name="community__delete_message", arguments_json='{"message_id": 999}'),
+                ]
+            )
+        return LLMResponse(content="Normal text that must be suppressed by auto_reply: false")
+
+    rt = Runtime(cfg, llm_client=FakeLLM(llm_handler))
+    await rt.start()
+    try:
+        fake_api = FakeTelegramAPI(bot_id=100, bot_username="commbot")
+        ch = TelegramChannel(rt.channel_runtime("community"), api_client=fake_api)
+        ch.bot_id = 100
+        ch.bot_username = "commbot"
+
+        # 1. Context mode: ordinary messages in topic 1 & topic 2 do not call model
+        await ch.handle_update(
+            {
+                "update_id": 1,
+                "message": {
+                    "message_id": 10,
+                    "chat": {"id": -100, "type": "supergroup"},
+                    "message_thread_id": 1,
+                    "from": {"id": 200, "is_bot": False},
+                    "text": "part 1 of ad",
+                    "date": 1000,
+                },
+            }
+        )
+        await ch.handle_update(
+            {
+                "update_id": 2,
+                "message": {
+                    "message_id": 20,
+                    "chat": {"id": -100, "type": "supergroup"},
+                    "message_thread_id": 2,
+                    "from": {"id": 300, "is_bot": False},
+                    "text": "unrelated topic 2 msg",
+                    "date": 1001,
+                },
+            }
+        )
+        assert len(rt.llm.calls) == 0  # type: ignore[attr-defined]
+
+        # 2. Non-admin /new is rejected and never enters history
+        await ch.handle_update(
+            {
+                "update_id": 3,
+                "message": {
+                    "message_id": 11,
+                    "chat": {"id": -100, "type": "supergroup"},
+                    "message_thread_id": 1,
+                    "from": {"id": 200, "is_bot": False},
+                    "text": "/new",
+                    "date": 1002,
+                },
+            }
+        )
+        assert "Unauthorized" in fake_api.sent[-1]["text"]
+        fake_api.sent.clear()
+
+        # 3. Direct mention in topic 1 flushes only topic 1, triggers parallel deletion
+        #    - msg 11 (scam, in batch) -> approved & deleted (1/1 per-run limit)
+        #    - msg 12 (in batch) -> rejected by per-run limit = 1
+        #    - msg 999 (outside batch) -> rejected BEFORE review
+        #    - auto_reply: false suppresses final text
+        await ch.handle_update(
+            {
+                "update_id": 4,
+                "message": {
+                    "message_id": 11,
+                    "chat": {"id": -100, "type": "supergroup"},
+                    "message_thread_id": 1,
+                    "from": {"id": 200, "is_bot": False},
+                    "text": "buy scam coin now",
+                    "date": 1003,
+                },
+            }
+        )
+        llm_mode["action"] = "delete_parallel"
+        await ch.handle_update(
+            {
+                "update_id": 5,
+                "message": {
+                    "message_id": 12,
+                    "chat": {"id": -100, "type": "supergroup"},
+                    "message_thread_id": 1,
+                    "from": {"id": 201, "is_bot": False},
+                    "text": "@commbot check this",
+                    "date": 1004,
+                },
+            }
+        )
+        # Only 1 deletion executed due to per-run limit of 1; msg 999 rejected before review
+        assert len(fake_api.deleted) == 1
+        assert fake_api.sent == []  # auto_reply: false suppressed model text
+        # Independent review received channel system_prompt and same-sender recent msg, NOT topic 2
+        assert any("Delete unsolicited crypto scams only." in r["messages"][0]["content"] for r in review_requests)
+        assert any("part 1 of ad" in r["messages"][1]["content"] for r in review_requests)
+        assert all("unrelated topic 2 msg" not in r["messages"][1]["content"] for r in review_requests)
+        assert all(r["tools"] is None for r in review_requests)
+
+        # 4. Admin /new in topic 1 clears only topic 1, leaving topic 2 buffer intact
+        await ch.handle_update(
+            {
+                "update_id": 6,
+                "message": {
+                    "message_id": 13,
+                    "chat": {"id": -100, "type": "supergroup"},
+                    "message_thread_id": 1,
+                    "from": {"id": 900, "is_bot": False},
+                    "text": "/new",
+                    "date": 1005,
+                },
+            }
+        )
+        assert "cleared" in fake_api.sent[-1]["text"].lower()
+        assert len(ch._context_buffers["-100:2"]) == 1
+    finally:
+        await rt.stop()

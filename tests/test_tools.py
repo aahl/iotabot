@@ -1,0 +1,192 @@
+import asyncio
+import pytest
+
+from iotabot.config import load_config_from_dict
+from iotabot.errors import ToolError
+from iotabot.tools import (
+    RegisteredTool,
+    ToolCallContext,
+    ToolRegistry,
+    ToolScope,
+)
+
+
+def _make_cfg():
+    raw = {
+        "providers": {"p": {"base_url": "http://x"}},
+        "agent": {"model": "p/m", "tool_timeout": "5s"},
+        "channels": {
+            "api_a": {
+                "type": "api",
+                "api_keys": ["k1"],
+                "include": ["gh.*"],
+                "exclude": ["gh.delete_*"],
+                "extra_tools": ["tg.send_message", "tg.delete_message"],
+                "tools": {
+                    "tg.send_message": {
+                        "description_append": "Always double check.",
+                        "defaults": {"chat_id": "${TG_CHAT_ID}"},
+                    }
+                },
+            },
+            "tg": {
+                "type": "telegram",
+                "include": ["channel.send_message", "channel.delete_message"],
+            },
+            "tg_wild": {
+                "type": "telegram",
+                "include": ["channel.*"],
+            },
+        },
+    }
+    return load_config_from_dict(raw, env={"TG_CHAT_ID": "-100999"})
+
+
+async def test_authorization_order_defaults_and_sanitization():
+    cfg = _make_cfg()
+    reg = ToolRegistry(cfg)
+    reg.register_source("gh", owner="mcp:gh", description="GitHub MCP")
+    reg.register_source("tg", owner="ch:tg", description="Telegram")
+    reg.register_source("tg_wild", owner="ch:tg_wild", description="Telegram Wild")
+
+    received = {}
+
+    async def ok_handler(args, ctx):
+        received.update(args)
+        return "ok"
+
+    reg.register_tool(
+        RegisteredTool(
+            source="gh",
+            name="list_issues",
+            description="List issues",
+            input_schema={"type": "object", "properties": {"state": {"type": "string"}}},
+            handler=ok_handler,
+            scope=ToolScope.GLOBAL_MCP,
+            mode="dynamic",
+        )
+    )
+    reg.register_tool(
+        RegisteredTool(
+            source="gh",
+            name="delete_repo",
+            description="Delete repo",
+            input_schema={"type": "object"},
+            handler=ok_handler,
+            scope=ToolScope.GLOBAL_MCP,
+            mode="dynamic",
+        )
+    )
+    reg.register_tool(
+        RegisteredTool(
+            source="tg",
+            name="send_message",
+            description="Send TG msg",
+            input_schema={
+                "type": "object",
+                "properties": {"chat_id": {"type": "integer"}, "text": {"type": "string"}},
+                "required": ["chat_id", "text"],
+            },
+            handler=ok_handler,
+            scope=ToolScope.CHANNEL_OWN,
+            owner_channel="tg",
+            mode="direct",
+        )
+    )
+    reg.register_tool(
+        RegisteredTool(
+            source="tg",
+            name="delete_message",
+            description="Moderation delete",
+            input_schema={"type": "object", "properties": {"message_id": {"type": "integer"}}},
+            handler=ok_handler,
+            scope=ToolScope.CHANNEL_MODERATION,
+            owner_channel="tg",
+            can_share_extra=False,
+            mode="direct",
+        )
+    )
+    reg.register_tool(
+        RegisteredTool(
+            source="tg_wild",
+            name="delete_message",
+            description="Moderation delete",
+            input_schema={"type": "object"},
+            handler=ok_handler,
+            scope=ToolScope.CHANNEL_MODERATION,
+            owner_channel="tg_wild",
+            can_share_extra=False,
+            mode="direct",
+        )
+    )
+
+    # api_a gets gh.list_issues (dynamic) and tg.send_message (extra_tools, direct),
+    # NOT gh.delete_repo (excluded) and NOT tg.delete_message (moderation cannot be shared).
+    resolved_a = reg.resolve_for_caller("api_a")
+    assert set(resolved_a.keys()) == {("gh", "list_issues"), ("tg", "send_message")}
+
+    # tg_wild has include: [channel.*] which MUST NOT enable moderation tools
+    resolved_wild = reg.resolve_for_caller("tg_wild")
+    assert ("tg_wild", "delete_message") not in resolved_wild
+
+    # tg has exact include: [channel.delete_message] which enables moderation tool
+    resolved_tg = reg.resolve_for_caller("tg")
+    assert ("tg", "delete_message") in resolved_tg
+
+    # Default coercion (string "-100999" -> int -100999), hidden from model required list, redacted in event args
+    r_send = resolved_a[("tg", "send_message")]
+    assert "chat_id" not in (r_send.model_schema.get("required") or [])
+    assert "Always double check." in r_send.effective_description
+    res, sanitized = await reg.execute_resolved(
+        r_send, {"text": "hello"}, ToolCallContext(channel_name="api_a")
+    )
+    assert res == "ok"
+    assert received == {"chat_id": -100999, "text": "hello"}
+    assert "chat_id" not in sanitized  # env-injected default excluded from event args
+    assert sanitized == {"text": "hello"}
+
+    # Dynamic tool_list + keyword fallback when semantic router fails
+    openai_tools, direct_map, dyn_map = reg.build_model_tools(resolved_a)
+    tool_names = [t["function"]["name"] for t in openai_tools]
+    assert "tg__send_message" in tool_names
+    assert "tool_list" in tool_names and "tool_call" in tool_names
+
+    async def failing_router(q, cands):
+        raise RuntimeError("fast model down")
+
+    listed = await reg.handle_tool_list(
+        dynamic_map=dyn_map,
+        arguments={"query": "issues", "include_schema": True},
+        semantic_route_fn=failing_router,
+    )
+    assert len(listed["tools"]) == 1
+    assert listed["tools"][0]["name"] == "list_issues"
+    assert "inputSchema" in listed["tools"][0]
+
+
+async def test_tool_timeout_marks_outcome_unknown():
+    cfg = _make_cfg()
+    reg = ToolRegistry(cfg)
+    reg.register_source("slow", owner="p:slow")
+
+    async def slow_handler(args, ctx):
+        await asyncio.sleep(5.0)
+        return "done"
+
+    reg.register_tool(
+        RegisteredTool(
+            source="slow",
+            name="op",
+            description="Slow",
+            input_schema={"type": "object"},
+            handler=slow_handler,
+            scope=ToolScope.GLOBAL_PLUGIN,
+            tool_timeout=0.05,
+        )
+    )
+    resolved = reg.resolve_for_caller("unrestricted")
+    r_op = resolved[("slow", "op")]
+    with pytest.raises(ToolError) as exc_info:
+        await reg.execute_resolved(r_op, {}, ToolCallContext(channel_name="unrestricted"))
+    assert exc_info.value.code == "timeout"
+    assert exc_info.value.outcome_unknown is True
