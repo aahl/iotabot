@@ -1,0 +1,17 @@
+.git
+.gitignore
+.venv
+.env
+.env.*
+*.local.*
+.agents
+.idea
+.openidea
+.DS_Store
+.pytest_cache
+__pycache__
+*.pyc
+data/
+docs/
+tests/
+config.yaml
