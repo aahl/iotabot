@@ -189,3 +189,34 @@ def register(plugin):
         assert ("broken_plug", "partial") not in resolved
     finally:
         await rt.stop()
+
+
+async def test_plugin_manager_uses_iotabot_plugins_dir_env(tmp_path: Path, monkeypatch):
+    custom_dir = tmp_path / "custom_plugins"
+    custom_dir.mkdir()
+    (custom_dir / "env_plug.py").write_text(
+        """
+def register(plugin):
+    async def hi(args, ctx):
+        return "hi"
+    plugin.tool("hi", hi, description="Hi")
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("IOTABOT_PLUGINS_DIR", str(custom_dir))
+    raw = {
+        "providers": {"p": {"base_url": "http://x"}},
+        "agent": {"model": "p/main"},
+        "storage": {"path": ":memory:"},
+    }
+    cfg = load_config_from_dict(raw, base_dir=tmp_path, env={})
+    rt = Runtime(cfg)
+    await rt.start()
+    try:
+        pm = PluginManager(rt, builtin_dir=tmp_path / "no_builtins")
+        assert pm.external_dir == custom_dir.resolve()
+        pm.discover_and_register()
+        assert "env_plug" in pm.loaded_plugins
+    finally:
+        await rt.stop()
+

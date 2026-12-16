@@ -14,8 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from iotabot.errors import ConfigError
 
 _DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$")
-_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-_FULL_ENV_VAR_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_FULL_ENV_VAR_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}$")
 _SOURCE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _RESERVED_SOURCE_NAMES = frozenset({"channel", "tool_list", "tool_call"})
 _FORBIDDEN_PLUGIN_KEYS = frozenset(
@@ -111,20 +111,38 @@ def _resolve_env_in_value(
         full_match = _FULL_ENV_VAR_RE.match(value)
         if full_match:
             var_name = full_match.group(1)
-            if var_name not in env:
-                raise ConfigError(f"Missing environment variable '{var_name}' at '{path}'")
-            resolved = env[var_name]
-            meta = DefaultValueMeta(from_env=True, full_env_ref=True, env_var_name=var_name)
+            fallback = full_match.group(2)
+            env_val = env.get(var_name)
+            if fallback is not None:
+                if env_val is not None and env_val != "":
+                    resolved = env_val
+                    from_env = True
+                else:
+                    resolved = fallback
+                    from_env = False
+            else:
+                if var_name not in env:
+                    raise ConfigError(f"Missing environment variable '{var_name}' at '{path}'")
+                resolved = env[var_name]
+                from_env = True
+            meta = DefaultValueMeta(from_env=from_env, full_env_ref=True, env_var_name=var_name)
             return resolved, meta if is_default_entry else None
 
         found_env = False
 
         def _replace(match: re.Match[str]) -> str:
             nonlocal found_env
-            found_env = True
             var_name = match.group(1)
+            fallback = match.group(2)
+            env_val = env.get(var_name)
+            if fallback is not None:
+                if env_val is not None and env_val != "":
+                    found_env = True
+                    return env_val
+                return fallback
             if var_name not in env:
                 raise ConfigError(f"Missing environment variable '{var_name}' at '{path}'")
+            found_env = True
             return env[var_name]
 
         resolved = _ENV_VAR_RE.sub(_replace, value)
@@ -587,7 +605,26 @@ def load_config_from_dict(
 
     cfg.config_dir = effective_base
     cfg.defaults_meta = defaults_meta
-    if not cfg.storage.path:
+
+    # Apply standard IOTABOT_* environment overrides for server host/port and DB path
+    env_host = effective_env.get("IOTABOT_HOST", "").strip()
+    if env_host:
+        cfg.server.host = env_host
+
+    env_port = effective_env.get("IOTABOT_PORT", "").strip()
+    if env_port:
+        try:
+            port_val = int(env_port)
+        except ValueError as exc:
+            raise ConfigError(f"Invalid IOTABOT_PORT '{env_port}': must be an integer") from exc
+        if not (1 <= port_val <= 65535):
+            raise ConfigError(f"Invalid IOTABOT_PORT '{env_port}': must be between 1 and 65535")
+        cfg.server.port = port_val
+
+    env_db = effective_env.get("IOTABOT_DB_PATH", "").strip()
+    if env_db:
+        cfg.storage.path = env_db
+    elif not cfg.storage.path:
         cfg.storage.path = str(default_storage_path(effective_env))
 
     # Resolve file:// prompts

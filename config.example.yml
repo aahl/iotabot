@@ -2,30 +2,30 @@
 # set the referenced environment variables and adjust model limits.
 # This example requires npx and a readable /workspace.
 server:
-  host: 0.0.0.0
-  port: 8080
+  host: ${IOTABOT_HOST:-0.0.0.0}
+  port: ${IOTABOT_PORT:-18780}
 
 providers:
   primary:
-    base_url: https://api.openai.com/v1
-    api_key: ${MODEL_API_KEY}
+    base_url: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+    api_key: ${OPENAI_API_KEY}
     timeout: 120s
     max_retries: 3
     models:
-      gpt-4.1:
+      gpt-6-sol:
         context_window: 128000
         max_output_tokens: 8192
   gateway:
     base_url: ${GATEWAY_BASE_URL}
     api_key: ${GATEWAY_API_KEY}
     models:
-      openai/gpt-4.1-mini:
+      openai/gpt-6-luna:
         context_window: 32000
         max_output_tokens: 4096
 
 agent:
-  model: primary/gpt-4.1
-  fast_model: gateway/openai/gpt-4.1-mini
+  model: primary/gpt-6-sol
+  fast_model: gateway/openai/gpt-6-luna
   system_prompt: |
     Help users check project status. Distinguish completed actions from recommendations.
   system_prompt_append: Reply in Chinese by default.
@@ -46,7 +46,7 @@ context:
 
 storage:
   # Optional; defaults to $XDG_DATA_HOME/iotabot/data.db or ~/.local/share/iotabot/data.db.
-  # path: ./data/data.db
+  path: ${IOTABOT_DB_PATH:-~/.local/share/iotabot/data.db}
   context_mode: current
   history_ttl: 90d
 
@@ -121,7 +121,7 @@ channels:
     type: api
     api_keys:
       - ${READONLY_API_KEY}
-    model: gateway/openai/gpt-4.1-mini
+    model: gateway/openai/gpt-6-luna
     include:
       - github.list_*
   editor:

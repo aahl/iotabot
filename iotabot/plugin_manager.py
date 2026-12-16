@@ -6,6 +6,7 @@ import asyncio
 import importlib
 import importlib.util
 import logging
+import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -127,7 +128,15 @@ class PluginManager:
         self.runtime = runtime
         self.config: IotaBotConfig = runtime.config
         self.builtin_dir = builtin_dir or (Path(__file__).parent / "plugins")
-        self.external_dir = external_dir if external_dir is not None else (self.config.config_dir / "plugins")
+        if external_dir is not None:
+            self.external_dir = external_dir
+        else:
+            env_plugins_dir = os.environ.get("IOTABOT_PLUGINS_DIR", "").strip()
+            self.external_dir = (
+                Path(env_plugins_dir).expanduser().resolve()
+                if env_plugins_dir
+                else (self.config.config_dir / "plugins")
+            )
 
         self.channel_factories: dict[str, tuple[str, ChannelFactory]] = {}  # type -> (plugin_name, factory)
         self.channels: dict[str, Any] = {}  # instance_name -> channel instance

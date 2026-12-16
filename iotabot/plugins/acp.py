@@ -16,6 +16,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from iotabot import __version__
 from iotabot.errors import ToolError
 from iotabot.plugin_manager import PluginContext
 from iotabot.runtime import ChannelRuntime
@@ -215,7 +216,7 @@ class ACPConnectionSession:
         can_load = self.runtime.storage.context_mode == "full"
         return {
             "protocolVersion": params.get("protocolVersion", 1),
-            "agentInfo": {"name": "iotabot", "version": "0.1.0"},
+            "agentInfo": {"name": "iotabot", "version": __version__},
             "agentCapabilities": {
                 "loadSession": can_load,
                 "sessionCapabilities": {"resume": {}},

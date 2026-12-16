@@ -12,7 +12,7 @@ from iotabot.errors import ConfigError
 
 def _example_env() -> dict[str, str]:
     return {
-        "MODEL_API_KEY": "sk-primary",
+        "OPENAI_API_KEY": "sk-primary",
         "GATEWAY_BASE_URL": "https://gateway.example.com/v1",
         "GATEWAY_API_KEY": "sk-gateway",
         "GITHUB_MCP_URL": "https://mcp.example.com/github",
@@ -33,17 +33,19 @@ def _example_env() -> dict[str, str]:
 
 def test_load_example_config():
     cfg = load_config(Path(__file__).parent.parent / "config.example.yml", env=_example_env())
-    assert cfg.server.port == 8080
-    assert cfg.agent.model == "primary/gpt-4.1"
-    assert cfg.agent.fast_model == "gateway/openai/gpt-4.1-mini"
+    assert cfg.server.host == "0.0.0.0"
+    assert cfg.server.port == 18780
+    assert cfg.providers["primary"].base_url == "https://api.openai.com/v1"
+    assert cfg.agent.model == "primary/gpt-6-sol"
+    assert cfg.agent.fast_model == "gateway/openai/gpt-6-luna"
     assert cfg.resolve_models("readonly_api") == (
-        "gateway/openai/gpt-4.1-mini",
-        "gateway/openai/gpt-4.1-mini",
+        "gateway/openai/gpt-6-luna",
+        "gateway/openai/gpt-6-luna",
     )
     # Provider/model split only at first slash
-    pname, _, mname, limits = cfg.resolve_provider_and_model("gateway/openai/gpt-4.1-mini")
+    pname, _, mname, limits = cfg.resolve_provider_and_model("gateway/openai/gpt-6-luna")
     assert pname == "gateway"
-    assert mname == "openai/gpt-4.1-mini"
+    assert mname == "openai/gpt-6-luna"
     assert limits is not None and limits.context_window == 32000
 
     # Full env var metadata tracked for defaults
@@ -168,4 +170,59 @@ def test_default_config_path_xdg():
         env={"XDG_DATA_HOME": "/tmp/custom-data"},
     )
     assert cfg.storage.path == "/tmp/custom-data/iotabot/data.db"
+
+
+def test_env_overrides_host_port_and_db_path():
+    raw = {
+        "server": {"host": "127.0.0.1", "port": 8080},
+        "providers": {"p": {"base_url": "http://x"}},
+        "agent": {"model": "p/m"},
+        "storage": {"path": "./old.db"},
+    }
+    cfg = load_config_from_dict(
+        raw,
+        env={
+            "IOTABOT_HOST": "0.0.0.0",
+            "IOTABOT_PORT": "9090",
+            "IOTABOT_DB_PATH": "/app/data/custom.db",
+        },
+    )
+    assert cfg.server.host == "0.0.0.0"
+    assert cfg.server.port == 9090
+    assert cfg.storage.path == "/app/data/custom.db"
+
+    with pytest.raises(ConfigError, match="IOTABOT_PORT"):
+        load_config_from_dict(raw, env={"IOTABOT_PORT": "not-a-port"})
+    with pytest.raises(ConfigError, match="IOTABOT_PORT"):
+        load_config_from_dict(raw, env={"IOTABOT_PORT": "70000"})
+
+
+def test_env_var_default_syntax():
+    raw = {
+        "server": {"host": "${MY_HOST:-127.0.0.1}", "port": "${MY_PORT:-18780}"},
+        "providers": {
+            "p": {
+                "base_url": "${MY_BASE_URL:-https://api.openai.com/v1}",
+                "api_key": "Bearer ${MY_KEY:-fallback-token}",
+            }
+        },
+        "agent": {"model": "p/m"},
+    }
+    # Unset or empty falls back to default
+    cfg = load_config_from_dict(raw, env={"MY_HOST": ""})
+    assert cfg.server.host == "127.0.0.1"
+    assert cfg.server.port == 18780
+    assert cfg.providers["p"].base_url == "https://api.openai.com/v1"
+    assert cfg.providers["p"].api_key == "Bearer fallback-token"
+
+    # Set non-empty overrides default
+    cfg2 = load_config_from_dict(
+        raw,
+        env={"MY_HOST": "0.0.0.0", "MY_PORT": "9000", "MY_KEY": "real-key"},
+    )
+    assert cfg2.server.host == "0.0.0.0"
+    assert cfg2.server.port == 9000
+    assert cfg2.providers["p"].api_key == "Bearer real-key"
+
+
 

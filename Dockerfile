@@ -16,8 +16,8 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 # Copy application source and install the iotabot package
 COPY iotabot ./iotabot
-RUN uv sync --frozen --no-dev && mkdir -p /app/data /app/plugins
+RUN uv sync --frozen --no-dev && mkdir -p /root/.config/iotabot/plugins /root/.local/share/iotabot
 
-EXPOSE 8080
+EXPOSE 18780
 
-CMD ["iotabot", "serve", "-c", "/app/config.yaml"]
+CMD ["iotabot", "serve"]
