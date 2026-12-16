@@ -134,6 +134,7 @@ class Runtime:
         messages: list[dict[str, Any]] | None = None,
         session_id: str | None = None,
         interaction: dict[str, Any] | None = None,
+        system_prompt_append: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         stream: bool = True,
@@ -154,7 +155,11 @@ class Runtime:
                         submissions=[
                             PendingSubmission(
                                 content=content or "",
-                                metadata={"interaction": interaction, "stateless_messages": messages},
+                                metadata={
+                                    "interaction": interaction,
+                                    "stateless_messages": messages,
+                                    "system_prompt_append": system_prompt_append,
+                                },
                                 event_queue=queue,
                             )
                         ],
@@ -208,7 +213,7 @@ class Runtime:
             channel_name,
             session_id,
             content=content or "",
-            metadata={"interaction": interaction},
+            metadata={"interaction": interaction, "system_prompt_append": system_prompt_append},
             message_policy=policy,
             runner=_runner,
         )
@@ -228,6 +233,7 @@ class Runtime:
         messages: list[dict[str, Any]] | None = None,
         session_id: str | None = None,
         interaction: dict[str, Any] | None = None,
+        system_prompt_append: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         stream: bool = False,
@@ -244,6 +250,7 @@ class Runtime:
             messages=messages,
             session_id=session_id,
             interaction=interaction,
+            system_prompt_append=system_prompt_append,
             temperature=temperature,
             max_tokens=max_tokens,
             stream=stream,
@@ -434,8 +441,17 @@ class Runtime:
         )
         return resp.content
 
-    def _build_system_messages(self, channel_name: str, *, has_dynamic_tools: bool) -> list[dict[str, Any]]:
+    def _build_system_messages(
+        self,
+        channel_name: str,
+        *,
+        has_dynamic_tools: bool,
+        system_prompt_append: str | None = None,
+    ) -> list[dict[str, Any]]:
         business = self.config.resolve_system_prompt(channel_name)
+        if system_prompt_append and system_prompt_append.strip():
+            extra = system_prompt_append.strip()
+            business = f"{business}\n\n{extra}" if business else extra
         operational = _build_operational_instructions(has_dynamic_tools=has_dynamic_tools)
         return [
             {"role": "system", "content": business},
@@ -522,6 +538,14 @@ class Runtime:
         started_at = time.monotonic()
 
         active_queues = [s.event_queue for s in submissions]
+        append_parts: list[str] = []
+        for sub in submissions:
+            append = sub.metadata.get("system_prompt_append")
+            if isinstance(append, str) and append.strip():
+                part = append.strip()
+                if part not in append_parts:
+                    append_parts.append(part)
+        run_system_prompt_append: str | None = "\n\n".join(append_parts) if append_parts else None
 
         async def _emit(event: dict[str, Any]) -> None:
             ev = {"run_id": run_id, **event}
@@ -602,6 +626,12 @@ class Runtime:
                     steered = slot.drain_steered()
                     for st_sub in steered:
                         active_queues.append(st_sub.event_queue)
+                        st_append = st_sub.metadata.get("system_prompt_append")
+                        if isinstance(st_append, str) and st_append.strip():
+                            st_part = st_append.strip()
+                            if st_part not in append_parts:
+                                append_parts.append(st_part)
+                                run_system_prompt_append = "\n\n".join(append_parts)
                         st_msg = {
                             "role": "user",
                             "content": st_sub.content,
@@ -621,7 +651,11 @@ class Runtime:
                     has_interaction=interaction is not None,
                 )
                 openai_tools, direct_map, dynamic_map = self.registry.build_model_tools(resolved_tools)
-                sys_msgs = self._build_system_messages(channel_name, has_dynamic_tools=bool(dynamic_map))
+                sys_msgs = self._build_system_messages(
+                    channel_name,
+                    has_dynamic_tools=bool(dynamic_map),
+                    system_prompt_append=run_system_prompt_append,
+                )
 
                 # Check context budget & compact if needed
                 await self._maybe_compact(
@@ -1346,6 +1380,7 @@ class ChannelRuntime:
         messages: list[dict[str, Any]] | None = None,
         session_id: str | None = None,
         interaction: dict[str, Any] | None = None,
+        system_prompt_append: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         stream: bool = True,
@@ -1357,6 +1392,7 @@ class ChannelRuntime:
             messages=messages,
             session_id=session_id,
             interaction=interaction,
+            system_prompt_append=system_prompt_append,
             temperature=temperature,
             max_tokens=max_tokens,
             stream=stream,
@@ -1370,6 +1406,7 @@ class ChannelRuntime:
         messages: list[dict[str, Any]] | None = None,
         session_id: str | None = None,
         interaction: dict[str, Any] | None = None,
+        system_prompt_append: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         stream: bool = False,
@@ -1381,6 +1418,7 @@ class ChannelRuntime:
             messages=messages,
             session_id=session_id,
             interaction=interaction,
+            system_prompt_append=system_prompt_append,
             temperature=temperature,
             max_tokens=max_tokens,
             stream=stream,
