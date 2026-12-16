@@ -1,9 +1,14 @@
-name: Publish to PyPI
+name: Release
 
 on:
   workflow_dispatch:
   release:
     types: [published]
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - .github/**
+      - docs/**
   push:
     branches: [main]
     paths-ignore:
@@ -11,8 +16,29 @@ on:
       - docs/**
 
 jobs:
+  test:
+    name: Run tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run pytest
+        run: uv run pytest -v
+
   build:
     name: Build distribution 📦
+    needs:
+      - test
     runs-on: ubuntu-latest
     outputs:
       PYPI_PKG_NAME: ${{ steps.prepare.outputs.PYPI_PKG_NAME }}
