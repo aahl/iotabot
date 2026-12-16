@@ -379,3 +379,95 @@ async def test_telegram_base_url_and_extras_extraction():
     assert "promo_ch" in extras
     assert "Join(https://t.me/promo_ch)" in extras
 
+
+async def test_telegram_ban_threshold_and_display_name():
+    raw = {
+        "providers": {"p": {"base_url": "http://x"}},
+        "agent": {"model": "p/main", "fast_model": "p/fast"},
+        "storage": {"path": ":memory:"},
+        "channels": {
+            "comm": {
+                "type": "telegram",
+                "token": "fake",
+                "include": ["channel.delete_message", "channel.ban_chat_member"],
+            }
+        },
+    }
+    cfg = load_config_from_dict(raw, env={})
+
+    async def llm_handler(rec):
+        if rec["model"] == "fast":
+            if "BAN" in rec["messages"][0]["content"]:
+                return LLMResponse(content='{"ban": true, "reason": "repeat spammer"}')
+            return LLMResponse(content='{"delete": true, "reason": "spam"}')
+        return LLMResponse(content="ok")
+
+    rt = Runtime(cfg, llm_client=FakeLLM(llm_handler))
+    await rt.start()
+    try:
+        api = FakeTelegramAPI(bot_id=100, bot_username="bot")
+        api.banned: list[tuple[int | str, int]] = []  # type: ignore[attr-defined]
+
+        async def _ban(*, chat_id, user_id, revoke_messages=False):
+            api.banned.append((chat_id, user_id))  # type: ignore[attr-defined]
+            return True
+
+        api.ban_chat_member = _ban  # type: ignore[attr-defined]
+        api.members[(-100, 100)] = {"status": "administrator", "can_delete_messages": True, "can_restrict_members": True}
+        api.members[(-100, 555)] = {"status": "member", "user": {"id": 555, "first_name": "Spam", "last_name": "Guy", "username": "spamguy"}}
+
+        orig_get_member = api.get_chat_member
+
+        async def _get_member(*, chat_id, user_id):
+            if (chat_id, user_id) in api.members:
+                return api.members[(chat_id, user_id)]
+            return await orig_get_member(chat_id=chat_id, user_id=user_id)
+
+        api.get_chat_member = _get_member  # type: ignore[assignment]
+
+        ch = TelegramChannel(rt.channel_runtime("comm"), api_client=api)
+        ch.bot_id = 100
+        assert ch.min_deletions_before_ban == 3
+
+        from iotabot.plugins.telegram import TelegramMessageItem
+        from iotabot.tools import ToolCallContext
+
+        item = TelegramMessageItem(
+            message_id=1,
+            chat_id=-100,
+            chat_type="supergroup",
+            message_thread_id=None,
+            sender_id=555,
+            sender_is_bot=False,
+            sender_username="spamguy",
+            sender_name="Spam Guy",
+            text="buy scam",
+            date=100,
+        )
+        ctx = ToolCallContext(
+            channel_name="comm",
+            run_id="r1",
+            interaction={"channel": "comm", "chat_id": -100, "message_thread_id": None, "batch_messages": {1: item}},
+        )
+
+        # 2 deletions -> ban still rejected (threshold is 3)
+        await ch._tool_delete_message({"message_id": 1}, ctx)
+        await ch._tool_delete_message({"message_id": 1}, ctx)
+        res_early = await ch._tool_ban_chat_member({"user_id": 555}, ctx)
+        assert res_early["banned"] is False
+        assert "2 < 3" in res_early["reason"]
+
+        # 3rd deletion -> ban succeeds and returns display_name
+        del_res = await ch._tool_delete_message({"message_id": 1}, ctx)
+        assert del_res["sender_deleted_count"] == 3
+        assert del_res["sender_name"] == "Spam Guy"
+
+        res_ok = await ch._tool_ban_chat_member({"user_id": 555}, ctx)
+        assert res_ok["banned"] is True
+        assert res_ok["display_name"] == "Spam Guy"
+        assert res_ok["username"] == "spamguy"
+        assert api.banned == [(-100, 555)]  # type: ignore[attr-defined]
+    finally:
+        await rt.stop()
+
+
