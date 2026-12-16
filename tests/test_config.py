@@ -32,7 +32,7 @@ def _example_env() -> dict[str, str]:
 
 
 def test_load_example_config():
-    cfg = load_config(Path(__file__).parent.parent / "config.example.yaml", env=_example_env())
+    cfg = load_config(Path(__file__).parent.parent / "config.example.yml", env=_example_env())
     assert cfg.server.port == 8080
     assert cfg.agent.model == "primary/gpt-4.1"
     assert cfg.agent.fast_model == "gateway/openai/gpt-4.1-mini"
@@ -145,3 +145,27 @@ def test_prompt_file_and_compaction_ratios(tmp_path: Path):
     raw["context"] = {"compact_threshold": 0.8, "compact_target": 0.5}
     cfg = load_config_from_dict(raw, base_dir=tmp_path, env={})
     assert cfg.resolve_system_prompt() == "Custom prompt body.\n\nExtra line."
+
+
+def test_default_config_path_xdg():
+    from iotabot.config import default_config_path, default_storage_path
+
+    p_xdg = default_config_path(env={"XDG_CONFIG_HOME": "/tmp/custom-xdg"})
+    assert p_xdg == Path("/tmp/custom-xdg/iotabot/config.yml")
+
+    p_default = default_config_path(env={})
+    assert p_default == Path.home() / ".config" / "iotabot" / "config.yml"
+
+    db_xdg = default_storage_path(env={"XDG_DATA_HOME": "/tmp/custom-data"})
+    assert db_xdg == Path("/tmp/custom-data/iotabot/data.db")
+
+    db_default = default_storage_path(env={})
+    assert db_default == Path.home() / ".local" / "share" / "iotabot" / "data.db"
+
+    # Omitting storage section uses XDG default path
+    cfg = load_config_from_dict(
+        {"providers": {"p": {"base_url": "http://x"}}, "agent": {"model": "p/m"}},
+        env={"XDG_DATA_HOME": "/tmp/custom-data"},
+    )
+    assert cfg.storage.path == "/tmp/custom-data/iotabot/data.db"
+

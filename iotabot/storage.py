@@ -61,9 +61,12 @@ class Storage:
     async def open(self) -> None:
         if self._db is not None:
             return
-        if self.path != ":memory:":
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._db = await aiosqlite.connect(self.path)
+        db_target = self.path
+        if db_target != ":memory:":
+            expanded = Path(db_target).expanduser()
+            expanded.parent.mkdir(parents=True, exist_ok=True)
+            db_target = str(expanded)
+        self._db = await aiosqlite.connect(db_target)
         await self._db.execute("PRAGMA journal_mode=WAL")
         await self._db.execute("PRAGMA foreign_keys=ON")
         await self._init_schema()

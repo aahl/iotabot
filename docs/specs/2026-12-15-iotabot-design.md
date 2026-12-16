@@ -492,7 +492,7 @@ ACP references: [Transports](https://agentclientprotocol.com/protocol/v1/transpo
 
 ## Complete configuration example
 
-Copy [config.example.yaml](../../config.example.yaml) from the project root to `config.yaml`, supply the referenced environment variables and adjust model limits to match the deployment. This example needs `npx`, a readable `/workspace` and a writable `./data` directory. The two API instances share the listener but have different credentials and tool permissions. The Telegram instances illustrate contextual and active groups using distinct bot tokens. The active example leaves deletion commented out; enable it only after reviewing the group rules and granting the bot the required Telegram permissions. The optional mailer and SSE examples require external plugins.
+Copy [config.example.yml](../../config.example.yml) from the project root to `~/.config/iotabot/config.yml`, supply the referenced environment variables and adjust model limits to match the deployment. This example needs `npx`, a readable `/workspace` and a writable `./data` directory. The two API instances share the listener but have different credentials and tool permissions. The Telegram instances illustrate contextual and active groups using distinct bot tokens. The active example leaves deletion commented out; enable it only after reviewing the group rules and granting the bot the required Telegram permissions. The optional mailer and SSE examples require external plugins.
 
 ## Acceptance scenarios
 

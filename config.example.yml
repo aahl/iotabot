@@ -1,5 +1,6 @@
-# Copy to config.yaml, set the referenced environment variables and adjust model limits.
-# This example requires npx, a readable /workspace and a writable ./data directory.
+# Copy to ~/.config/iotabot/config.yml (or pass -c /path/to/config.yml),
+# set the referenced environment variables and adjust model limits.
+# This example requires npx and a readable /workspace.
 server:
   host: 0.0.0.0
   port: 8080
@@ -44,7 +45,8 @@ context:
   keep_tool_turns: 2
 
 storage:
-  path: ./data/iotabot.db
+  # Optional; defaults to $XDG_DATA_HOME/iotabot/data.db or ~/.local/share/iotabot/data.db.
+  # path: ./data/data.db
   context_mode: current
   history_ttl: 90d
 

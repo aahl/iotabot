@@ -308,7 +308,7 @@ class ContextConfig(BaseModel):
 
 
 class StorageConfig(BaseModel):
-    path: str = "./data/iotabot.db"
+    path: str | None = None
     context_mode: Literal["current", "full"] = "current"
     history_ttl: float = 90 * 86400.0
 
@@ -587,6 +587,8 @@ def load_config_from_dict(
 
     cfg.config_dir = effective_base
     cfg.defaults_meta = defaults_meta
+    if not cfg.storage.path:
+        cfg.storage.path = str(default_storage_path(effective_env))
 
     # Resolve file:// prompts
     cfg.agent.system_prompt = _load_prompt_text(cfg.agent.system_prompt, effective_base, "agent.system_prompt")
@@ -607,9 +609,25 @@ def load_config_from_dict(
     return cfg
 
 
+def default_config_path(env: Mapping[str, str] | None = None) -> Path:
+    """Return the XDG default config path: $XDG_CONFIG_HOME/iotabot/config.yml or ~/.config/iotabot/config.yml."""
+    effective_env = os.environ if env is None else env
+    xdg = effective_env.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return base / "iotabot" / "config.yml"
+
+
+def default_storage_path(env: Mapping[str, str] | None = None) -> Path:
+    """Return the XDG default SQLite path: $XDG_DATA_HOME/iotabot/data.db or ~/.local/share/iotabot/data.db."""
+    effective_env = os.environ if env is None else env
+    xdg = effective_env.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    return base / "iotabot" / "data.db"
+
+
 def load_config(path: str | Path, *, env: Mapping[str, str] | None = None) -> IotaBotConfig:
     """Load and validate an IotaBot YAML configuration file."""
-    cfg_path = Path(path).resolve()
+    cfg_path = Path(path).expanduser().resolve()
     try:
         text = cfg_path.read_text(encoding="utf-8")
     except OSError as exc:

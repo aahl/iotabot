@@ -11,7 +11,7 @@ from typing import Sequence
 import uvicorn
 
 from iotabot.acp_bridge import run_acp_bridge
-from iotabot.config import load_config
+from iotabot.config import default_config_path, load_config
 from iotabot.http_server import build_asgi_app
 from iotabot.mcp_client import MCPManager
 from iotabot.plugin_manager import PluginManager
@@ -84,12 +84,23 @@ async def _run_acp_standalone(config_path: str, channel_name: str) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="iotabot", description="IotaBot lightweight Python agent")
     sub = parser.add_subparsers(dest="command", required=True)
+    default_cfg = str(default_config_path())
 
     serve_p = sub.add_parser("serve", help="Start the persistent IotaBot service")
-    serve_p.add_argument("-c", "--config", default="config.yaml", help="Path to YAML configuration file")
+    serve_p.add_argument(
+        "-c",
+        "--config",
+        default=default_cfg,
+        help="Path to YAML configuration file (default: $XDG_CONFIG_HOME/iotabot/config.yml or ~/.config/iotabot/config.yml)",
+    )
 
     acp_p = sub.add_parser("acp", help="Run ACP over stdio (standalone or remote Bridge)")
-    acp_p.add_argument("-c", "--config", default="config.yaml", help="Path to YAML configuration file (standalone mode)")
+    acp_p.add_argument(
+        "-c",
+        "--config",
+        default=default_cfg,
+        help="Path to YAML configuration file (standalone mode; default: ~/.config/iotabot/config.yml)",
+    )
     group = acp_p.add_mutually_exclusive_group(required=True)
     group.add_argument("--channel", help="Configured ACP channel instance name (standalone mode)")
     group.add_argument("--url", help="Remote WebSocket /acp URL (Bridge mode, reads IOTABOT_ACP_KEY)")
