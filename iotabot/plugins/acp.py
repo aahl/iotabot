@@ -84,7 +84,10 @@ class _LocalClientMCP:
         res = await session.call_tool(tool_name, arguments=arguments)
         parts = [getattr(c, "text", str(c)) for c in (getattr(res, "content", None) or [])]
         text = "\n".join(parts)
-        if getattr(res, "isError", False):
+        is_err = getattr(res, "is_error", None)
+        if is_err is None:
+            is_err = getattr(res, "isError", False)
+        if is_err:
             raise ToolError(text or f"Client MCP tool '{tool_name}' failed", code="execution_error")
         return text
 
@@ -583,8 +586,11 @@ class ACPConnectionSession:
                             source=srv_name,
                             name=tname,
                             description=mcp_tool.description or "",
-                            input_schema=getattr(mcp_tool, "inputSchema", None)
-                            or {"type": "object", "properties": {}},
+                            input_schema=(
+                                getattr(mcp_tool, "input_schema", None)
+                                or getattr(mcp_tool, "inputSchema", None)
+                                or {"type": "object", "properties": {}}
+                            ),
                             handler=_local_call,
                             scope=ToolScope.ACP_SESSION,
                             owner_channel=self.channel.name,

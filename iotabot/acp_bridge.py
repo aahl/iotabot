@@ -142,7 +142,11 @@ class ACPBridge:
                 "server": srv_name,
                 "name": tool.name,
                 "description": tool.description or "",
-                "inputSchema": getattr(tool, "inputSchema", None) or {"type": "object", "properties": {}},
+                "inputSchema": (
+                    getattr(tool, "input_schema", None)
+                    or getattr(tool, "inputSchema", None)
+                    or {"type": "object", "properties": {}}
+                ),
             }
             for srv_name, tool in discovered
         ]
