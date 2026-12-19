@@ -379,6 +379,33 @@ async def test_telegram_base_url_and_extras_extraction():
     assert "promo_ch" in extras
     assert "Join(https://t.me/promo_ch)" in extras
 
+    contact_extras = _extract_message_extras(
+        {
+            "contact": {
+                "phone_number": "+8613800000000",
+                "first_name": "Promo",
+                "last_name": "Bot",
+                "user_id": 12345,
+                "vcard": "BEGIN:VCARD\nFN:Promo Bot\nORG:Spam Inc\nEND:VCARD",
+            }
+        }
+    )
+    assert "name=Promo Bot" in contact_extras
+    assert "phone=+8613800000000" in contact_extras
+    assert "user_id=12345" in contact_extras
+    assert "ORG:Spam Inc" in contact_extras
+    assert "media=" not in contact_extras
+
+    ext_contact_extras = _extract_message_extras(
+        {
+            "external_reply": {
+                "contact": {"phone_number": "123456", "first_name": "Ad"},
+            }
+        }
+    )
+    assert "external_reply(" in ext_contact_extras
+    assert "contact=name=Ad, phone=123456" in ext_contact_extras
+
 
 async def test_telegram_ban_threshold_and_display_name():
     raw = {
