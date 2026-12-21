@@ -254,6 +254,28 @@ def _extract_origin_desc(origin: dict[str, Any] | None) -> str:
     return " ".join(parts).strip()
 
 
+def _summarize_contact(contact: dict[str, Any]) -> str:
+    """Summarize a Telegram Contact object, including vCard text (truncated)."""
+    parts: list[str] = []
+    first = str(contact.get("first_name") or "").strip()
+    last = str(contact.get("last_name") or "").strip()
+    name = " ".join(part for part in (first, last) if part)
+    if name:
+        parts.append(f"name={name[:100]}")
+    phone = str(contact.get("phone_number") or "").strip()
+    if phone:
+        parts.append(f"phone={phone[:64]}")
+    user_id = contact.get("user_id")
+    if user_id is not None:
+        parts.append(f"user_id={user_id}")
+    vcard = " ".join(str(contact.get("vcard") or "").split())
+    if vcard:
+        if len(vcard) > 600:
+            vcard = vcard[:599] + "…"
+        parts.append(f"vcard={vcard}")
+    return ", ".join(parts)
+
+
 def _extract_message_extras(msg: dict[str, Any]) -> str:
     """Extract non-plaintext ad/spam carriers (links, external_reply, quote, forward, buttons, media)."""
     notes: list[str] = []
@@ -286,6 +308,10 @@ def _extract_message_extras(msg: dict[str, Any]) -> str:
         ext_lpo = ext_reply.get("link_preview_options")
         if isinstance(ext_lpo, dict) and ext_lpo.get("url"):
             ext_parts.append(f"url={ext_lpo['url']}")
+        ext_contact = ext_reply.get("contact")
+        if isinstance(ext_contact, dict):
+            desc = _summarize_contact(ext_contact)
+            ext_parts.append(f"contact={desc}" if desc else "contact=present")
         for mtype in ("photo", "video", "document", "animation", "sticker", "audio", "voice", "poll"):
             if ext_reply.get(mtype):
                 ext_parts.append(f"media={mtype}")
@@ -317,11 +343,17 @@ def _extract_message_extras(msg: dict[str, Any]) -> str:
     # 6. Media attachments
     media_types = [
         mtype
-        for mtype in ("photo", "video", "document", "animation", "sticker", "audio", "voice", "contact", "poll")
+        for mtype in ("photo", "video", "document", "animation", "sticker", "audio", "voice", "poll")
         if msg.get(mtype)
     ]
     if media_types:
         notes.append(f"media={media_types}")
+
+    # 7. Shared contact / business card (used for contact-card ads)
+    contact = msg.get("contact")
+    if isinstance(contact, dict):
+        desc = _summarize_contact(contact)
+        notes.append(f"contact={desc}" if desc else "contact=present")
 
     return "; ".join(notes)
 
