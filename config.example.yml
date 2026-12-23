@@ -53,6 +53,10 @@ storage:
 mcp:
   mode: dynamic
   servers:
+    exa:
+      transport: http
+      url: https://mcp.exa.ai/mcp
+      description: Search the web and fetch clean webpage content via Exa (no API key required).
     github:
       transport: http
       url: ${GITHUB_MCP_URL}
