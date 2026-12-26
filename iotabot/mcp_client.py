@@ -247,6 +247,7 @@ class _ManagedMCPConnection:
                     handler=_handler,
                     scope=ToolScope.GLOBAL_MCP,
                     mode=eff_mode,
+                    public=self.server_cfg.public,
                     source_timeout=self.server_cfg.timeout,
                     tool_timeout=override.timeout if override else None,
                     source_defaults=source_defaults,

@@ -57,6 +57,7 @@ class RegisteredTool:
     handler: ToolHandler
     scope: ToolScope
     mode: str = "direct"  # "direct" or "dynamic"
+    public: bool = True  # False: hidden by default, only enabled by an explicit include
     requires_interaction: bool = False
     can_share_extra: bool = True
     owner_channel: str | None = None
@@ -153,6 +154,18 @@ def _matches_exact_moderation(patterns: list[str], qualified_name: str, caller_c
     return False
 
 
+def _interaction_patterns(interaction: dict[str, Any] | None, key: str) -> list[str]:
+    """Read per-conversation tool include/exclude patterns from the interaction context."""
+    if not isinstance(interaction, dict):
+        return []
+    value = interaction.get(key)
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(item).strip() for item in value if isinstance(item, str) and item.strip()]
+
+
 def _validate_direct_name(direct_name: str) -> None:
     if not _DIRECT_NAME_RE.match(direct_name):
         raise ConfigError(
@@ -244,27 +257,43 @@ class ToolRegistry:
         *,
         session_id: str | None = None,
         has_interaction: bool = False,
+        interaction: dict[str, Any] | None = None,
     ) -> dict[tuple[str, str], ResolvedTool]:
-        """Compute the exact set of authorized tools for a channel caller."""
+        """Compute the exact set of authorized tools for a channel/conversation caller."""
         ch_cfg: ChannelConfig | None = self._config.channels.get(channel_name)
         include = ch_cfg.include if ch_cfg is not None else None
         exclude = ch_cfg.exclude if ch_cfg is not None else []
         extra_tools = ch_cfg.extra_tools if ch_cfg is not None else []
         caller_tool_overrides = ch_cfg.tools if ch_cfg is not None else {}
+        conv_include = _interaction_patterns(interaction, "tool_include")
+        conv_exclude = _interaction_patterns(interaction, "tool_exclude")
+
+        def matches(patterns: list[str], tool: RegisteredTool) -> bool:
+            qname = tool.qualified_name
+            return any(_match_pattern(pat, qname, caller_channel=channel_name, tool=tool) for pat in patterns)
 
         authorized: dict[tuple[str, str], RegisteredTool] = {}
 
         # Step 2: Filter channel's default set
         for tool in self._tools.values():
             qname = tool.qualified_name
-            is_eligible_default = False
-
             if tool.scope in (ToolScope.GLOBAL_MCP, ToolScope.GLOBAL_PLUGIN):
-                is_eligible_default = True
-            elif tool.scope == ToolScope.CHANNEL_OWN and tool.owner_channel == channel_name:
-                if not tool.requires_interaction or has_interaction:
-                    is_eligible_default = True
-            elif tool.scope == ToolScope.CHANNEL_MODERATION and tool.owner_channel == channel_name:
+                matched_channel_include = include is not None and len(include) > 0 and matches(include, tool)
+                if not tool.public:
+                    # Non-public tools are never exposed by default: only an explicit include enables them.
+                    if matched_channel_include or (include is None and conv_include and matches(conv_include, tool)):
+                        authorized[(tool.source, tool.name)] = tool
+                    continue
+                if include is None or matched_channel_include:
+                    authorized[(tool.source, tool.name)] = tool
+                continue
+
+            is_eligible_default = False
+            if tool.scope == ToolScope.CHANNEL_OWN:
+                if tool.owner_channel == channel_name:
+                    if not tool.requires_interaction or has_interaction:
+                        is_eligible_default = True
+            elif tool.scope == ToolScope.CHANNEL_MODERATION:
                 # Off by default; must be explicitly named (no wildcard) in channel include
                 if include and _matches_exact_moderation(include, qname, channel_name, tool):
                     if not tool.requires_interaction or has_interaction:
@@ -276,14 +305,12 @@ class ToolRegistry:
 
             if not is_eligible_default:
                 continue
-
             if include is None:
                 authorized[(tool.source, tool.name)] = tool
             elif len(include) == 0:
                 continue
-            else:
-                if any(_match_pattern(pat, qname, caller_channel=channel_name, tool=tool) for pat in include):
-                    authorized[(tool.source, tool.name)] = tool
+            elif matches(include, tool):
+                authorized[(tool.source, tool.name)] = tool
 
         # Step 3: Add cross-channel extra_tools (exact qualified names, non-private, non-moderation, non-ACP)
         for et in extra_tools:
@@ -293,18 +320,22 @@ class ToolRegistry:
             tool = self._tools.get((src, tname, None))
             if tool is None:
                 continue
-            if tool.scope in (ToolScope.CHANNEL_MODERATION, ToolScope.ACP_SESSION):
+            if not tool.public or tool.scope in (ToolScope.CHANNEL_MODERATION, ToolScope.ACP_SESSION):
                 continue
             if not tool.can_share_extra or tool.requires_interaction:
                 continue
             authorized[(tool.source, tool.name)] = tool
 
-        # Step 4: Apply channel exclusions last (also removes matching extra_tools)
+        # Step 4: Apply per-conversation exclusions, then channel exclusions last
+        if conv_exclude:
+            for key in list(authorized.keys()):
+                tool = authorized[key]
+                if matches(conv_exclude, tool):
+                    del authorized[key]
         if exclude:
             for key in list(authorized.keys()):
                 tool = authorized[key]
-                qname = tool.qualified_name
-                if any(_match_pattern(pat, qname, caller_channel=channel_name, tool=tool) for pat in exclude):
+                if matches(exclude, tool):
                     del authorized[key]
 
         # Step 5: Apply caller tool settings (description, defaults, timeout; never grants access)

@@ -190,3 +190,47 @@ async def test_tool_timeout_marks_outcome_unknown():
         await reg.execute_resolved(r_op, {}, ToolCallContext(channel_name="unrestricted"))
     assert exc_info.value.code == "timeout"
     assert exc_info.value.outcome_unknown is True
+
+
+async def test_non_public_plugin_tools_require_include_and_conversation_filters_apply():
+    raw = {
+        "providers": {"p": {"base_url": "http://x"}},
+        "agent": {"model": "p/m", "tool_timeout": "5s"},
+        "channels": {
+            "wechat": {"type": "api", "api_keys": ["k1"]},
+            "strict": {"type": "api", "api_keys": ["k2"], "include": ["pub.*"]},
+        },
+    }
+    cfg = load_config_from_dict(raw, env={})
+    reg = ToolRegistry(cfg)
+    reg.register_source("pub", owner="plugin:pub")
+    reg.register_source("secret", owner="plugin:secret")
+
+    async def handler(args, ctx):
+        return "ok"
+
+    reg.register_tool(RegisteredTool(
+        source="pub", name="open", description="Public", input_schema={"type": "object"},
+        handler=handler, scope=ToolScope.GLOBAL_PLUGIN, public=True,
+    ))
+    reg.register_tool(RegisteredTool(
+        source="secret", name="hidden", description="Hidden", input_schema={"type": "object"},
+        handler=handler, scope=ToolScope.GLOBAL_PLUGIN, public=False,
+    ))
+
+    # Non-public tool is not exposed by default.
+    assert set(reg.resolve_for_caller("wechat")) == {("pub", "open")}
+
+    # A conversation include enables it only for that conversation.
+    family = {"channel": "wechat", "chat": "family", "tool_include": ["secret.*"]}
+    assert set(reg.resolve_for_caller("wechat", interaction=family)) == {("pub", "open"), ("secret", "hidden")}
+    other = {"channel": "wechat", "chat": "other"}
+    assert set(reg.resolve_for_caller("wechat", interaction=other)) == {("pub", "open")}
+
+    # Conversation exclude removes matching tools; exclude wins over include.
+    excluded = {"channel": "wechat", "tool_include": ["secret.*"], "tool_exclude": ["pub.*"]}
+    assert set(reg.resolve_for_caller("wechat", interaction=excluded)) == {("secret", "hidden")}
+
+    # Channel include whitelist still gates everything: conversation include cannot bypass it.
+    assert set(reg.resolve_for_caller("strict", interaction=family)) == {("pub", "open")}
+    assert set(reg.resolve_for_caller("strict")) == {("pub", "open")}

@@ -65,8 +65,14 @@ class PluginContext:
         description: str = "",
         input_schema: dict[str, Any] | None = None,
         timeout: float | None = None,
+        public: bool | None = None,
     ) -> None:
-        """Register a globally available plugin tool under this plugin's source name."""
+        """Register a plugin tool under this plugin's source name.
+
+        ``public`` defaults to the plugin setting ``public`` (default true). A
+        non-public tool is hidden unless a channel or conversation ``include``
+        explicitly matches it.
+        """
         validate_source_name(self.name, kind="plugin tool source")
         if not self._registered_tool_source:
             self._manager.runtime.registry.register_source(
@@ -75,6 +81,12 @@ class PluginContext:
                 description=str(self.settings.get("description") or self.name),
             )
             self._registered_tool_source = True
+        if public is None:
+            raw_public = self.settings.get("public", True)
+            if isinstance(raw_public, bool):
+                public = raw_public
+            else:
+                public = str(raw_public).strip().lower() not in ("0", "false", "no", "off")
         mode = str(self.settings.get("mode") or "direct")
         self._manager.runtime.registry.register_tool(
             RegisteredTool(
@@ -85,6 +97,7 @@ class PluginContext:
                 handler=handler,
                 scope=ToolScope.GLOBAL_PLUGIN,
                 mode=mode,
+                public=bool(public),
                 tool_timeout=timeout,
             )
         )

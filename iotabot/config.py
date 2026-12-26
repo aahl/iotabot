@@ -352,6 +352,7 @@ class ToolOverrideConfig(BaseModel):
 
 class MCPServerConfig(BaseModel):
     enabled: bool = True
+    public: bool = True
     mode: Literal["direct", "dynamic"] | None = None
     transport: Literal["stdio", "http"] = "stdio"
     command: str | None = None
