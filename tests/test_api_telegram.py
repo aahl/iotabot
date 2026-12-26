@@ -338,6 +338,59 @@ async def test_telegram_group_modes_topics_commands_and_moderation():
         await rt.stop()
 
 
+async def test_telegram_send_message_auto_delete_after():
+    from iotabot.tools import ToolCallContext
+
+    raw = {
+        "providers": {"p": {"base_url": "http://x"}},
+        "agent": {"model": "p/main"},
+        "storage": {"path": ":memory:"},
+        "channels": {"tg": {"type": "telegram", "token": "fake"}},
+    }
+    cfg = load_config_from_dict(raw, env={})
+    rt = Runtime(cfg)
+    await rt.start()
+    try:
+        fake = FakeTelegramAPI()
+        ch = TelegramChannel(rt.channel_runtime("tg"), api_client=fake)
+        ctx = ToolCallContext(
+            channel_name="tg",
+            session_id="s",
+            interaction={"channel": "tg", "chat_id": -100, "message_thread_id": None},
+        )
+
+        # Default: no auto delete task
+        res = await ch._tool_send_message({"text": "keep"}, ctx)
+        assert res == {"ok": True, "message_id": 1001, "auto_delete_after": 0}
+        assert fake.deleted == []
+        assert not ch._auto_delete_tasks
+
+        # Invalid values rejected
+        for bad in (-1, 172801, True, 1.5, "10"):
+            with pytest.raises(Exception) as err:
+                await ch._tool_send_message({"text": "x", "auto_delete_after": bad}, ctx)
+            assert getattr(err.value, "code", "") == "invalid_arguments"
+
+        # Positive delay schedules in-memory delete task and stop cancels it
+        res = await ch._tool_send_message({"text": "temp", "auto_delete_after": 60}, ctx)
+        assert res["auto_delete_after"] == 60
+        assert len(ch._auto_delete_tasks) == 1
+        await ch.stop()
+        assert fake.deleted == []
+        assert not ch._auto_delete_tasks
+
+        # Expiry deletes the sent message
+        fake2 = FakeTelegramAPI()
+        ch.api = fake2
+        ch._schedule_auto_delete(-100, 42, 0.01)
+        await asyncio.sleep(0.05)
+        assert fake2.deleted == [(-100, 42)]
+        assert not ch._auto_delete_tasks
+        await ch.stop()
+    finally:
+        await rt.stop()
+
+
 async def test_telegram_base_url_and_extras_extraction():
     from iotabot.plugins.telegram import HttpxTelegramAPI, _extract_message_extras
 
@@ -498,3 +551,85 @@ async def test_telegram_ban_threshold_and_display_name():
         await rt.stop()
 
 
+
+
+async def test_telegram_edited_message_update_and_polling():
+    from iotabot.plugins.telegram import HttpxTelegramAPI, TelegramMessageItem
+
+    raw = {
+        "providers": {"p": {"base_url": "http://x"}},
+        "agent": {"model": "p/main"},
+        "storage": {"path": ":memory:"},
+        "channels": {
+            "comm": {
+                "type": "telegram",
+                "token": "fake",
+                "group_mode": "context",
+                "auto_reply": False,
+                "include": ["channel.delete_message"],
+            }
+        },
+    }
+    cfg = load_config_from_dict(raw, env={})
+    seen_prompts: list[str] = []
+
+    async def llm_handler(rec):
+        seen_prompts.append(str(rec["messages"][-1]["content"]))
+        return LLMResponse(content="")
+
+    rt = Runtime(cfg, llm_client=FakeLLM(llm_handler))
+    await rt.start()
+    try:
+        fake_api = FakeTelegramAPI(bot_id=100, bot_username="commbot")
+        ch = TelegramChannel(rt.channel_runtime("comm"), api_client=fake_api)
+        ch.bot_id = 100
+        ch.bot_username = "commbot"
+
+        # An edited message must be fed to the model and marked as EDITED
+        await ch.handle_update(
+            {
+                "update_id": 1,
+                "edited_message": {
+                    "message_id": 42,
+                    "chat": {"id": -100, "type": "supergroup"},
+                    "from": {"id": 200, "is_bot": False},
+                    "text": "@commbot edited spam content",
+                    "date": 1000,
+                    "edit_date": 1100,
+                },
+            }
+        )
+        assert len(seen_prompts) == 1
+        assert "[EDITED]" in seen_prompts[0]
+        assert "edited spam content" in seen_prompts[0]
+
+        # Polling must request edited_message updates as well
+        captured: list[dict[str, Any]] = []
+
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return {"ok": True, "result": []}
+
+        class _PollClient:
+            async def post(self, url, json=None):
+                captured.append(json or {})
+                return _Resp()
+
+            async def aclose(self):
+                pass
+
+        api = HttpxTelegramAPI("123:abc", base_url="https://example.test")
+        await api._poll_client.aclose()
+        api._poll_client = _PollClient()  # type: ignore[assignment]
+        try:
+            await api.get_updates(offset=7, timeout=1)
+        finally:
+            await api.aclose()
+        assert captured and captured[0]["offset"] == 7
+        assert "message" in captured[0]["allowed_updates"]
+        assert "edited_message" in captured[0]["allowed_updates"]
+        assert isinstance(TelegramMessageItem(message_id=1, chat_id=1, chat_type="group", message_thread_id=None, sender_id=1, sender_is_bot=False, sender_username=None, text="", date=0), TelegramMessageItem)
+    finally:
+        await rt.stop()

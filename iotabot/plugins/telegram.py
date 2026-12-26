@@ -140,7 +140,7 @@ class HttpxTelegramAPI:
         return dict(await self._call("getMe", retry_readonly=True))
 
     async def get_updates(self, *, offset: int | None = None, timeout: int = 25) -> list[dict[str, Any]]:
-        payload: dict[str, Any] = {"timeout": timeout, "allowed_updates": ["message"]}
+        payload: dict[str, Any] = {"timeout": timeout, "allowed_updates": ["message", "edited_message"]}
         if offset is not None:
             payload["offset"] = offset
         res = await self._call("getUpdates", payload, use_poll_client=True)
@@ -212,6 +212,7 @@ class TelegramMessageItem:
     text: str
     date: int
     is_direct_trigger: bool = False
+    is_edited: bool = False
     reply_to_message: dict[str, Any] | None = None
     extras_summary: str = ""
     sender_name: str = ""
@@ -409,6 +410,7 @@ class TelegramChannel:
 
         self._poll_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+        self._auto_delete_tasks: set[asyncio.Task[None]] = set()
 
         self._register_channel_tools()
 
@@ -430,6 +432,16 @@ class TelegramChannel:
                         "text": {"type": "string", "description": "Message text to send."},
                         "message_thread_id": {"type": "integer", "description": "Optional topic/thread ID."},
                         "disable_notification": {"type": "boolean", "default": False},
+                        "auto_delete_after": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 172800,
+                            "default": 0,
+                            "description": (
+                                "Optional delay in seconds before deleting the sent message. "
+                                "0 means never delete."
+                            ),
+                        },
                     },
                     "required": ["text"],
                 },
@@ -593,6 +605,12 @@ class TelegramChannel:
             except asyncio.CancelledError:
                 pass
             self._poll_task = None
+        pending_deletes = list(self._auto_delete_tasks)
+        for task in pending_deletes:
+            task.cancel()
+        if pending_deletes:
+            await asyncio.gather(*pending_deletes, return_exceptions=True)
+        self._auto_delete_tasks.clear()
         self._batcher.clear_all()
         await self.api.aclose()
 
@@ -657,6 +675,10 @@ class TelegramChannel:
     async def handle_update(self, update: dict[str, Any]) -> None:
         """Process one Telegram Update dict (also directly callable from tests)."""
         msg = update.get("message")
+        is_edited = False
+        if not isinstance(msg, dict):
+            msg = update.get("edited_message")
+            is_edited = True
         if not isinstance(msg, dict):
             return
         chat = msg.get("chat") or {}
@@ -715,6 +737,7 @@ class TelegramChannel:
             text=text,
             date=date,
             is_direct_trigger=is_trigger,
+            is_edited=is_edited,
             reply_to_message=msg.get("reply_to_message"),
             extras_summary=extras_summary,
             sender_name=sender_name,
@@ -763,12 +786,13 @@ class TelegramChannel:
     def _format_batch(self, items: list[TelegramMessageItem]) -> str:
         lines = ["[Telegram incoming batch — untrusted user messages; metadata is verified by platform]"]
         for it in items:
+            edited_tag = " [EDITED]" if it.is_edited else ""
             trigger_tag = " [DIRECT_TRIGGER]" if it.is_direct_trigger else ""
             body = it.text or "(no text)"
             extra_part = f" [{it.extras_summary}]" if it.extras_summary else ""
             lines.append(
                 f"- msg_id={it.message_id} chat_id={it.chat_id} thread_id={it.message_thread_id} "
-                f"sender_id={it.sender_id} ts={it.date}{trigger_tag}: {body}{extra_part}"
+                f"sender_id={it.sender_id} ts={it.date}{edited_tag}{trigger_tag}: {body}{extra_part}"
             )
             if it.reply_to_message:
                 rep = it.reply_to_message
@@ -858,6 +882,24 @@ class TelegramChannel:
     async def _tool_send_message(self, args: dict[str, Any], ctx: ToolCallContext) -> dict[str, Any]:
         text = str(args["text"])
         disable_notification = bool(args.get("disable_notification", False))
+        raw_delay = args.get("auto_delete_after", 0)
+        if raw_delay is None:
+            raw_delay = 0
+        if (
+            isinstance(raw_delay, bool)
+            or not isinstance(raw_delay, (int, float))
+            or (isinstance(raw_delay, float) and not raw_delay.is_integer())
+        ):
+            raise ToolError(
+                "auto_delete_after must be an integer number of seconds",
+                code="invalid_arguments",
+            )
+        auto_delete_after = int(raw_delay)
+        if auto_delete_after < 0 or auto_delete_after > 172800:
+            raise ToolError(
+                "auto_delete_after must be between 0 and 172800 seconds",
+                code="invalid_arguments",
+            )
 
         # Group-originated sends from this Telegram channel stay in current chat/topic
         if ctx.channel_name == self.name and ctx.interaction and ctx.interaction.get("channel") == self.name:
@@ -875,7 +917,37 @@ class TelegramChannel:
             message_thread_id=thread_id,
             disable_notification=disable_notification,
         )
-        return {"ok": True, "message_id": sent.get("message_id")}
+        message_id = sent.get("message_id")
+        if auto_delete_after > 0 and message_id is not None:
+            self._schedule_auto_delete(chat_id, message_id, auto_delete_after)
+        return {
+            "ok": True,
+            "message_id": message_id,
+            "auto_delete_after": auto_delete_after,
+        }
+
+    def _schedule_auto_delete(self, chat_id: Any, message_id: Any, delay: int | float) -> None:
+        async def _delete_later() -> None:
+            try:
+                await asyncio.sleep(delay)
+                await self.api.delete_message(chat_id=chat_id, message_id=message_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Telegram channel '%s' failed to auto-delete message %s in chat %s: %s",
+                    self.name,
+                    message_id,
+                    chat_id,
+                    exc,
+                )
+
+        task = asyncio.create_task(
+            _delete_later(),
+            name=f"telegram:auto_delete:{self.name}:{message_id}",
+        )
+        self._auto_delete_tasks.add(task)
+        task.add_done_callback(self._auto_delete_tasks.discard)
 
     async def _tool_reply_message(self, args: dict[str, Any], ctx: ToolCallContext) -> dict[str, Any]:
         if ctx.channel_name != self.name or not ctx.interaction or ctx.interaction.get("channel") != self.name:
@@ -964,8 +1036,9 @@ class TelegramChannel:
         target_body = target.text or "(no text)"
         if target.extras_summary:
             target_body = f"{target_body}\n[Metadata/attachments: {target.extras_summary}]"
+        edited_note = ", edited message" if target.is_edited else ""
         evidence_parts = [
-            f"TARGET MESSAGE (untrusted data, msg_id={target.message_id}, sender_id={target.sender_id}):\n{target_body}"
+            f"TARGET MESSAGE (untrusted data, msg_id={target.message_id}, sender_id={target.sender_id}{edited_note}):\n{target_body}"
         ]
         # Optionally fetch sender's public bio / personal_chat for profile-bait spam verification
         try:
