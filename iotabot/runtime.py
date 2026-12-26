@@ -150,6 +150,7 @@ class Runtime:
         session_id: str | None = None,
         interaction: dict[str, Any] | None = None,
         system_prompt_append: str | None = None,
+        system_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         stream: bool = True,
@@ -174,6 +175,7 @@ class Runtime:
                                     "interaction": interaction,
                                     "stateless_messages": messages,
                                     "system_prompt_append": system_prompt_append,
+                                    "system_prompt": system_prompt,
                                 },
                                 event_queue=queue,
                             )
@@ -228,7 +230,11 @@ class Runtime:
             channel_name,
             session_id,
             content=content or "",
-            metadata={"interaction": interaction, "system_prompt_append": system_prompt_append},
+            metadata={
+                "interaction": interaction,
+                "system_prompt_append": system_prompt_append,
+                "system_prompt": system_prompt,
+            },
             message_policy=policy,
             runner=_runner,
         )
@@ -249,6 +255,7 @@ class Runtime:
         session_id: str | None = None,
         interaction: dict[str, Any] | None = None,
         system_prompt_append: str | None = None,
+        system_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         stream: bool = False,
@@ -266,6 +273,7 @@ class Runtime:
             session_id=session_id,
             interaction=interaction,
             system_prompt_append=system_prompt_append,
+            system_prompt=system_prompt,
             temperature=temperature,
             max_tokens=max_tokens,
             stream=stream,
@@ -334,6 +342,7 @@ class Runtime:
             channel_name,
             session_id=session_id,
             has_interaction=interaction is not None,
+            interaction=interaction,
         )
         rtool = resolved.get((server, name))
         if rtool is None:
@@ -462,8 +471,12 @@ class Runtime:
         *,
         has_dynamic_tools: bool,
         system_prompt_append: str | None = None,
+        system_prompt: str | None = None,
     ) -> list[dict[str, Any]]:
-        business = self.config.resolve_system_prompt(channel_name)
+        if isinstance(system_prompt, str) and system_prompt.strip():
+            business = system_prompt.strip()
+        else:
+            business = self.config.resolve_system_prompt(channel_name)
         if system_prompt_append and system_prompt_append.strip():
             extra = system_prompt_append.strip()
             business = f"{business}\n\n{extra}" if business else extra
@@ -561,6 +574,11 @@ class Runtime:
                 if part not in append_parts:
                     append_parts.append(part)
         run_system_prompt_append: str | None = "\n\n".join(append_parts) if append_parts else None
+        run_system_prompt: str | None = None
+        for sub in submissions:
+            prompt_override = sub.metadata.get("system_prompt")
+            if isinstance(prompt_override, str) and prompt_override.strip():
+                run_system_prompt = prompt_override.strip()
 
         async def _emit(event: dict[str, Any]) -> None:
             ev = {"run_id": run_id, **event}
@@ -646,6 +664,9 @@ class Runtime:
                             if st_part not in append_parts:
                                 append_parts.append(st_part)
                                 run_system_prompt_append = "\n\n".join(append_parts)
+                        st_prompt = st_sub.metadata.get("system_prompt")
+                        if isinstance(st_prompt, str) and st_prompt.strip():
+                            run_system_prompt = st_prompt.strip()
                         st_msg = {
                             "role": "user",
                             "content": st_sub.content,
@@ -663,12 +684,14 @@ class Runtime:
                     channel_name,
                     session_id=session_id,
                     has_interaction=interaction is not None,
+                    interaction=interaction,
                 )
                 openai_tools, direct_map, dynamic_map = self.registry.build_model_tools(resolved_tools)
                 sys_msgs = self._build_system_messages(
                     channel_name,
                     has_dynamic_tools=bool(dynamic_map),
                     system_prompt_append=run_system_prompt_append,
+                    system_prompt=run_system_prompt,
                 )
 
                 # Use fast model while main model is cooling down after failure
@@ -1208,6 +1231,7 @@ class Runtime:
                 channel_name,
                 session_id=session_id,
                 has_interaction=interaction is not None,
+                interaction=interaction,
             )
             rtool = fresh_resolved.get((srv, nm))
             if rtool is None:
@@ -1265,6 +1289,7 @@ class Runtime:
             channel_name,
             session_id=session_id,
             has_interaction=interaction is not None,
+            interaction=interaction,
         )
         rtool = fresh_resolved.get((rtool_initial.tool.source, rtool_initial.tool.name))
         if rtool is None:
@@ -1447,6 +1472,7 @@ class ChannelRuntime:
         session_id: str | None = None,
         interaction: dict[str, Any] | None = None,
         system_prompt_append: str | None = None,
+        system_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         stream: bool = True,
@@ -1459,6 +1485,7 @@ class ChannelRuntime:
             session_id=session_id,
             interaction=interaction,
             system_prompt_append=system_prompt_append,
+            system_prompt=system_prompt,
             temperature=temperature,
             max_tokens=max_tokens,
             stream=stream,
@@ -1473,6 +1500,7 @@ class ChannelRuntime:
         session_id: str | None = None,
         interaction: dict[str, Any] | None = None,
         system_prompt_append: str | None = None,
+        system_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         stream: bool = False,
@@ -1485,6 +1513,7 @@ class ChannelRuntime:
             session_id=session_id,
             interaction=interaction,
             system_prompt_append=system_prompt_append,
+            system_prompt=system_prompt,
             temperature=temperature,
             max_tokens=max_tokens,
             stream=stream,

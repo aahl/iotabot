@@ -389,3 +389,27 @@ async def test_scenario_17_auto_reply_false_max_iterations_sends_notice():
         assert "iteration limit" in api.sent[0]["text"].lower()
     finally:
         await rt.stop()
+
+
+async def test_per_conversation_system_prompt_override_replaces_global_prompt():
+    raw = {
+        "providers": {"p": {"base_url": "http://x"}},
+        "agent": {"model": "p/main"},
+        "storage": {"path": ":memory:"},
+        "channels": {"chat": {"type": "api", "api_keys": ["k"]}},
+    }
+    cfg = load_config_from_dict(raw, env={})
+    llm = ScriptedLLM(lambda rec: asyncio.sleep(0, result=LLMResponse(content="ok")))
+    rt = Runtime(cfg, llm_client=llm)
+    await rt.start()
+    try:
+        await rt.complete("chat", content="hi", system_prompt="FAMILY OVERRIDE", system_prompt_append="APPENDED")
+        first_system = next(m["content"] for m in llm.calls[-1]["messages"] if m["role"] == "system")
+        assert "FAMILY OVERRIDE" in first_system and "APPENDED" in first_system
+        assert "IotaBot" not in first_system
+
+        await rt.complete("chat", content="hi", system_prompt_append="ONLY APPEND")
+        first_system = next(m["content"] for m in llm.calls[-1]["messages"] if m["role"] == "system")
+        assert "IotaBot" in first_system and "ONLY APPEND" in first_system
+    finally:
+        await rt.stop()
