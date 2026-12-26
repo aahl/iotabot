@@ -148,6 +148,23 @@ def test_prompt_file_and_compaction_ratios(tmp_path: Path):
     cfg = load_config_from_dict(raw, base_dir=tmp_path, env={})
     assert cfg.resolve_system_prompt() == "Custom prompt body.\n\nExtra line."
 
+    raw["channels"] = {
+        "override": {
+            "type": "api",
+            "api_keys": ["k1"],
+            "system_prompt": "Channel prompt.",
+            "system_prompt_append": "Channel extra.",
+        },
+        "append": {
+            "type": "api",
+            "api_keys": ["k2"],
+            "system_prompt_append": "Channel extra.",
+        },
+    }
+    cfg = load_config_from_dict(raw, base_dir=tmp_path, env={})
+    assert cfg.resolve_system_prompt("override") == "Channel prompt.\n\nChannel extra."
+    assert cfg.resolve_system_prompt("append") == "Custom prompt body.\n\nExtra line.\n\nChannel extra."
+
 
 def test_default_config_path_xdg():
     from iotabot.config import default_config_path, default_storage_path
