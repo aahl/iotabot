@@ -34,6 +34,9 @@ from iotabot.tools import (
 
 logger = logging.getLogger(__name__)
 
+# 主模型失败后改用快模型，过这么久再尝试一次主模型（秒）
+MAIN_MODEL_FALLBACK_SECONDS = 600.0
+
 
 @dataclass
 class RunResult:
@@ -86,6 +89,8 @@ class Runtime:
         self.registry = registry or ToolRegistry(config)
         self.llm: LLMClientProtocol = llm_client or OpenAICompatibleClient()
         self.scheduler = SessionScheduler(max_concurrency=config.agent.max_concurrency)
+        # main model reference -> monotonic timestamp until which fast model is used
+        self._main_fallback_until: dict[str, float] = {}
 
     async def start(self) -> None:
         await self.storage.open()
@@ -125,6 +130,16 @@ class Runtime:
         if ch and ch.max_iterations is not None:
             return ch.max_iterations
         return self.config.agent.max_iterations
+
+    def _main_fallback_active(self, main_ref: str) -> bool:
+        until = self._main_fallback_until.get(main_ref)
+        return until is not None and time.monotonic() < until
+
+    def _enter_main_fallback(self, main_ref: str) -> None:
+        self._main_fallback_until[main_ref] = time.monotonic() + MAIN_MODEL_FALLBACK_SECONDS
+
+    def _clear_main_fallback(self, main_ref: str) -> None:
+        self._main_fallback_until.pop(main_ref, None)
 
     async def chat(
         self,
@@ -556,18 +571,17 @@ class Runtime:
 
         main_ref, fast_ref = self.config.resolve_models(channel_name)
         _, main_provider, main_model, main_limits = self.config.resolve_provider_and_model(main_ref)
-        _, _, _, fast_limits = self.config.resolve_provider_and_model(fast_ref)
-        budget = compute_input_budget(main_limits, self.config.context)
+        _, fast_provider, fast_model, fast_limits = self.config.resolve_provider_and_model(fast_ref)
+        main_budget = compute_input_budget(main_limits, self.config.context)
         fast_budget = compute_input_budget(fast_limits, self.config.context)
         max_iterations = self._effective_max_iterations(channel_name)
+        has_fallback = fast_ref != main_ref
 
-        # Clamp requested max_tokens by server-side model output limits
-        effective_max_out = max_tokens
-        if main_limits and main_limits.max_output_tokens:
-            if effective_max_out is not None:
-                effective_max_out = min(effective_max_out, main_limits.max_output_tokens)
-            else:
-                effective_max_out = main_limits.max_output_tokens
+        def _clamp_max_out(limits: Any) -> int | None:
+            out = max_tokens
+            if limits and limits.max_output_tokens:
+                out = min(out, limits.max_output_tokens) if out is not None else limits.max_output_tokens
+            return out
 
         # Load stateful session or build temporary stateless record
         if session_id is not None:
@@ -657,13 +671,23 @@ class Runtime:
                     system_prompt_append=run_system_prompt_append,
                 )
 
+                # Use fast model while main model is cooling down after failure
+                fallback_active = has_fallback and self._main_fallback_active(main_ref)
+                if fallback_active:
+                    active_provider, active_model, active_limits = fast_provider, fast_model, fast_limits
+                    active_budget = fast_budget
+                else:
+                    active_provider, active_model, active_limits = main_provider, main_model, main_limits
+                    active_budget = main_budget
+                active_max_out = _clamp_max_out(active_limits)
+
                 # Check context budget & compact if needed
                 await self._maybe_compact(
                     channel_name=channel_name,
                     record=record,
                     sys_msgs=sys_msgs,
                     openai_tools=openai_tools,
-                    budget=budget,
+                    budget=active_budget,
                     fast_budget=fast_budget,
                     is_direct_mode=bool(direct_map) and not bool(dynamic_map),
                     emit=_emit,
@@ -694,23 +718,65 @@ class Runtime:
                     messages=record.messages,
                 )
 
-                # Request main model (retry once with forced compaction on explicit context overflow)
-                resp = await self._call_main_model_with_overflow_retry(
-                    channel_name=channel_name,
-                    provider=main_provider,
-                    model=main_model,
-                    record=record,
-                    sys_msgs=sys_msgs,
-                    req_tools=req_tools,
-                    budget=budget,
-                    fast_budget=fast_budget,
-                    is_direct_mode=bool(direct_map) and not bool(dynamic_map),
-                    temperature=temperature,
-                    max_tokens=effective_max_out,
-                    stream=stream,
-                    cancel_event=cancel_event,
-                    emit=_emit,
-                )
+                # Request the active model (retry once with forced compaction on explicit context overflow)
+                used_fallback = fallback_active
+                try:
+                    resp = await self._call_main_model_with_overflow_retry(
+                        channel_name=channel_name,
+                        provider=active_provider,
+                        model=active_model,
+                        record=record,
+                        sys_msgs=sys_msgs,
+                        req_tools=req_tools,
+                        budget=active_budget,
+                        fast_budget=fast_budget,
+                        is_direct_mode=bool(direct_map) and not bool(dynamic_map),
+                        temperature=temperature,
+                        max_tokens=active_max_out,
+                        stream=stream,
+                        cancel_event=cancel_event,
+                        emit=_emit,
+                    )
+                except ModelError as exc:
+                    if not has_fallback or fallback_active or exc.partial_output:
+                        raise
+                    # 主模型失败：记下冷却窗口并立即用快模型重试本次请求
+                    self._enter_main_fallback(main_ref)
+                    used_fallback = True
+                    logger.warning(
+                        "Main model %s failed (%s); falling back to fast model %s for %.0fs",
+                        main_ref,
+                        exc,
+                        fast_ref,
+                        MAIN_MODEL_FALLBACK_SECONDS,
+                    )
+                    await _emit(
+                        {
+                            "type": "model_fallback",
+                            "from": main_ref,
+                            "to": fast_ref,
+                            "error": str(exc),
+                        }
+                    )
+                    resp = await self._call_main_model_with_overflow_retry(
+                        channel_name=channel_name,
+                        provider=fast_provider,
+                        model=fast_model,
+                        record=record,
+                        sys_msgs=sys_msgs,
+                        req_tools=req_tools,
+                        budget=fast_budget,
+                        fast_budget=fast_budget,
+                        is_direct_mode=bool(direct_map) and not bool(dynamic_map),
+                        temperature=temperature,
+                        max_tokens=_clamp_max_out(fast_limits),
+                        stream=stream,
+                        cancel_event=cancel_event,
+                        emit=_emit,
+                    )
+                if not used_fallback and main_ref in self._main_fallback_until:
+                    logger.info("Main model %s recovered; clearing fallback", main_ref)
+                    self._clear_main_fallback(main_ref)
 
                 self._accumulate_usage(total_usage, resp.usage)
                 if resp.usage.reliable:

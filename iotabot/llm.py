@@ -191,6 +191,7 @@ class OpenAICompatibleClient:
                 raise ModelError(
                     f"Stream interrupted after partial output: {exc}",
                     retryable=False,
+                    partial_output=True,
                 ) from exc
             except ModelError as exc:
                 last_error = exc

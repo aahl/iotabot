@@ -41,12 +41,14 @@ class ModelError(IotaBotError):
         retryable: bool = False,
         context_overflow: bool = False,
         retry_after: float | None = None,
+        partial_output: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retryable = retryable
         self.context_overflow = context_overflow
         self.retry_after = retry_after
+        self.partial_output = partial_output
 
 
 class ContextLimitError(IotaBotError):
