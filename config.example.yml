@@ -189,6 +189,26 @@ channels:
       Keep technical discussions, project sharing and ambiguous messages.
       Do not announce moderation actions.
 
+  # Optional built-in scheduled task (cron: minute hour day month weekday).
+  # The model runs with this instance's model, prompt and tool permissions;
+  # use extra_tools to deliver results through another channel.
+  # daily_brief:
+  #   type: schedule
+  #   cron: "0 8 * * *"
+  #   timezone: Asia/Shanghai
+  #   prompt: Summarize overnight project activity and send the report to the dev group.
+  #   include:
+  #     - github.list_*
+  #   extra_tools:
+  #     - telegram.send_message
+  #   tools:
+  #     telegram.send_message:
+  #       defaults:
+  #         chat_id: ${TG_DEV_GROUP_ID}
+  #         message_thread_id: ${TG_GITHUB_THREAD_ID}
+  #   # Optional: reuse one session across runs; omit for stateless runs.
+  #   session_id: daily_brief
+
   # Optional external channel: install plugins/custom_sse.py before enabling.
   # events:
   #   type: custom_sse

@@ -35,6 +35,30 @@ IotaBot skips heavy agent frameworks and focuses on **safe tool exposure** and *
 - **Dual-Model Group Moderation**: Management tools (`delete_message`, `ban_chat_member`) are off by default and require exact allowlist grants. Every action passes through **batch/topic scope checks → admin/bot protection → independent fast-model agreement → rate limits & audit logs**, with on-demand profile inspection (`get_user_profile`) to catch profile-bait spam without false positives.
 - **Admin Slash Commands**: `/context`, `/compact`, `/clear` (`/new`), and `/stop` are restricted to verified `admin_ids` and never enter conversation history.
 
+### 4. Scheduled Tasks (`type: schedule`)
+- **Cron Triggers**: Each `type: schedule` channel instance is one scheduled job driven by a 5-field cron expression (`minute hour day month weekday`), with optional `timezone` (defaults to the system timezone).
+- **Model Execution & Tool Output**: Each trigger runs `prompt` with the instance's own `model`, `system_prompt`, and tool permissions. Deliver results by granting `extra_tools` (such as `telegram.send_message`) so the model calls the target channel's tool; the job itself does not post replies automatically.
+- **Session Continuity**: Runs are stateless by default; set a fixed `session_id` to reuse one session across runs.
+- **Example**:
+
+```yaml
+channels:
+  daily_brief:
+    type: schedule
+    cron: "0 8 * * *"
+    timezone: Asia/Shanghai
+    prompt: Summarize overnight project activity and send the report to the dev group.
+    include:
+      - github.list_*
+    extra_tools:
+      - telegram.send_message
+    tools:
+      telegram.send_message:
+        defaults:
+          chat_id: "${TG_DEV_GROUP_ID}"
+    # session_id: daily_brief  # Optional: fixed session ID for context continuity
+```
+
 ---
 
 ## Quick Start

@@ -35,6 +35,30 @@ IotaBot 不依赖臃肿的通用 Agent 框架，专注于**安全可控的工具
 - **双模型复核群管**：管理操作（`delete_message`、`ban_chat_member`）默认关闭，需在白名单精确启用；执行前强制经过**批次/话题范围校验 → 管理员保护 → 独立快速模型复核同意 → 频控与审计日志**，支持按需查询主页简介（`get_user_profile`）识别钓鱼引流号。
 - **管理员指令**：`/context`、`/compact`、`/clear`（`/new`）、`/stop` 仅限 `admin_ids` 使用，不进入对话历史。
 
+### 4. 定时任务（`type: schedule`）
+- **Cron 触发**：每个 `type: schedule` 的渠道实例是一个定时任务，按 5 字段 cron 表达式（`分 时 日 月 周`）触发，支持 `timezone`（默认使用系统时区）。
+- **模型执行与工具输出**：触发时以任务实例自己的 `model`、`system_prompt` 和工具权限运行 `prompt`；结果通过 `extra_tools`（如 `telegram.send_message`）让模型调用目标渠道工具发出，任务本身不自动回帖。
+- **会话连续性**：默认每次无状态执行；配置固定 `session_id` 后每次复用同一会话，保留上下文。
+- **配置示例**：
+
+```yaml
+channels:
+  daily_brief:
+    type: schedule
+    cron: "0 8 * * *"
+    timezone: Asia/Shanghai
+    prompt: Summarize overnight project activity and send the report to the dev group.
+    include:
+      - github.list_*
+    extra_tools:
+      - telegram.send_message
+    tools:
+      telegram.send_message:
+        defaults:
+          chat_id: "${TG_DEV_GROUP_ID}"
+    # session_id: daily_brief  # 可选：固定会话 ID 以复用上下文
+```
+
 ---
 
 ## 快速开始
