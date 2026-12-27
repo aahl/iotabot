@@ -53,6 +53,11 @@ class PluginContext:
         self._registered_tasks: list[tuple[str, BackgroundTaskFn]] = []
         self._registered_tool_source: bool = False
 
+    @property
+    def storage(self):
+        """Shared storage for plugin tools that need channel-scoped namespaces."""
+        return self._manager.runtime.storage
+
     def channel(self, channel_type: str, factory: ChannelFactory) -> None:
         self._manager._register_channel_type(self.name, channel_type, factory)
         self._registered_channel_types.append(channel_type)

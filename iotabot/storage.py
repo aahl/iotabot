@@ -122,10 +122,16 @@ class Storage:
                 key TEXT NOT NULL,
                 value_json TEXT NOT NULL,
                 updated_at REAL NOT NULL,
+                expires_at REAL,
                 PRIMARY KEY (namespace, key)
             );
             """
         )
+        # Migrate databases created before expires_at existed.
+        async with db.execute("PRAGMA table_info(kv_store)") as cursor:
+            kv_columns = {row[1] for row in await cursor.fetchall()}
+        if "expires_at" not in kv_columns:
+            await db.execute("ALTER TABLE kv_store ADD COLUMN expires_at REAL")
         await db.commit()
 
     def plugin_kv(self, plugin_name: str) -> ScopedKVStore:
@@ -168,6 +174,116 @@ class Storage:
             (namespace, key),
         )
         await db.commit()
+
+    async def kv_get_entry(
+        self,
+        namespace: str,
+        key: str,
+        *,
+        now: float | None = None,
+    ) -> tuple[Any, float | None] | None:
+        """Read a KV entry honoring expires_at; lazily delete expired entries."""
+        db = self._require_db()
+        current = time.time() if now is None else now
+        async with db.execute(
+            "SELECT value_json, expires_at FROM kv_store WHERE namespace = ? AND key = ?",
+            (namespace, key),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        value_json, expires_at = row
+        if expires_at is not None and expires_at <= current:
+            await db.execute(
+                "DELETE FROM kv_store WHERE namespace = ? AND key = ? AND expires_at IS NOT NULL AND expires_at <= ?",
+                (namespace, key, current),
+            )
+            await db.commit()
+            return None
+        return json.loads(value_json), expires_at
+
+    async def kv_set_entry(
+        self,
+        namespace: str,
+        key: str,
+        value_json: str,
+        *,
+        ttl_seconds: float | None = None,
+        now: float | None = None,
+    ) -> float | None:
+        """Write a pre-encoded JSON KV entry and optional TTL; return expires_at."""
+        db = self._require_db()
+        current = time.time() if now is None else now
+        expires_at = current + ttl_seconds if ttl_seconds is not None and ttl_seconds > 0 else None
+        await db.execute(
+            """
+            INSERT INTO kv_store (namespace, key, value_json, updated_at, expires_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(namespace, key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at,
+                expires_at = excluded.expires_at
+            """,
+            (namespace, key, value_json, current, expires_at),
+        )
+        await db.commit()
+        return expires_at
+
+    async def kv_delete_entry(
+        self,
+        namespace: str,
+        key: str,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Delete a KV entry; return True only if an unexpired entry existed."""
+        db = self._require_db()
+        current = time.time() if now is None else now
+        async with db.execute(
+            "SELECT expires_at FROM kv_store WHERE namespace = ? AND key = ?",
+            (namespace, key),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return False
+        expires_at = row[0]
+        await db.execute(
+            "DELETE FROM kv_store WHERE namespace = ? AND key = ?",
+            (namespace, key),
+        )
+        await db.commit()
+        return expires_at is None or expires_at > current
+
+    async def kv_list_entries(
+        self,
+        namespace: str,
+        *,
+        prefix: str = "",
+        limit: int = 100,
+        now: float | None = None,
+    ) -> tuple[list[tuple[str, Any, float | None]], bool]:
+        """List non-expired KV entries sorted by key; return (entries, truncated)."""
+        db = self._require_db()
+        current = time.time() if now is None else now
+        await db.execute(
+            "DELETE FROM kv_store WHERE namespace = ? AND expires_at IS NOT NULL AND expires_at <= ?",
+            (namespace, current),
+        )
+        await db.commit()
+        where = "namespace = ? AND (expires_at IS NULL OR expires_at > ?)"
+        params: list[Any] = [namespace, current]
+        if prefix:
+            where += " AND substr(key, 1, ?) = ?"
+            params.extend([len(prefix), prefix])
+        params.append(limit + 1)
+        async with db.execute(
+            f"SELECT key, value_json, expires_at FROM kv_store WHERE {where} ORDER BY key ASC LIMIT ?",
+            params,
+        ) as cursor:
+            rows = await cursor.fetchall()
+        truncated = len(rows) > limit
+        entries = [(str(row[0]), json.loads(row[1]), row[2]) for row in rows[:limit]]
+        return entries, truncated
 
     async def load_session(
         self,
