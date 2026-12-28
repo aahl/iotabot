@@ -8,6 +8,7 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Protocol
 
 import httpx
@@ -411,6 +412,8 @@ class TelegramChannel:
         self._poll_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._auto_delete_tasks: set[asyncio.Task[None]] = set()
+        self._last_poll_ok_at: float | None = None
+        self._last_update_at: float | None = None
 
         self._register_channel_tools()
 
@@ -581,6 +584,17 @@ class TelegramChannel:
         self.bot_id = int(me["id"]) if me.get("id") is not None else None
         self.bot_username = str(me.get("username") or "").lower() or None
 
+    def health_snapshot(self) -> dict[str, Any]:
+        def _iso(ts: float | None) -> str | None:
+            return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat() if ts is not None else None
+
+        return {
+            "type": "telegram",
+            "polling": bool(self._poll_task is not None and not self._poll_task.done()),
+            "last_poll_ok_at": _iso(self._last_poll_ok_at),
+            "last_update_at": _iso(self._last_update_at),
+        }
+
     async def start(self) -> None:
         if not self.token and isinstance(self.api, HttpxTelegramAPI):
             logger.warning("Telegram channel '%s' has no token configured; skipping polling.", self.name)
@@ -627,6 +641,7 @@ class TelegramChannel:
                         self.bot_username or self.bot_id,
                     )
                 updates = await self.api.get_updates(offset=offset, timeout=25)
+                self._last_poll_ok_at = time.time()
                 retry_delay = 2.0
                 for upd in updates:
                     uid = int(upd.get("update_id", 0))
@@ -636,6 +651,7 @@ class TelegramChannel:
                     offset = uid + 1
                     await self.runtime.state.set("update_offset", offset)
                     await self.handle_update(upd)
+                    self._last_update_at = time.time()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

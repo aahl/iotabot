@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from dataclasses import dataclass, field
@@ -75,6 +76,24 @@ class Storage:
         if self._db is not None:
             await self._db.close()
             self._db = None
+
+    async def ping(self, timeout: float = 2.0) -> bool:
+        """Check whether the SQLite connection responds within timeout."""
+        db = self._db
+        if db is None:
+            return False
+
+        async def _probe() -> None:
+            async with db.execute("SELECT 1") as cursor:
+                await cursor.fetchone()
+
+        try:
+            await asyncio.wait_for(_probe(), timeout=timeout)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        return True
 
     def _require_db(self) -> aiosqlite.Connection:
         if self._db is None:

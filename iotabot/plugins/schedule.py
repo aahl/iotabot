@@ -8,7 +8,7 @@ import os
 import time
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from iotabot.errors import ConfigError
@@ -288,6 +288,14 @@ class ScheduleChannel:
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._running = False
+
+    def health_snapshot(self) -> dict[str, Any]:
+        return {
+            "type": "schedule",
+            "running": bool(self._task is not None and not self._task.done()),
+            "cron": self.cron.expression,
+            "timezone": str(self.timezone),
+        }
 
     async def start(self) -> None:
         if self._task is not None:
