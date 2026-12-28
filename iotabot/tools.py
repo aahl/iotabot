@@ -86,6 +86,7 @@ class ResolvedTool:
     effective_defaults_meta: dict[str, DefaultValueMeta]
     effective_timeout: float
     model_schema: dict[str, Any]
+    effective_mode: str = "direct"
 
 
 def combine_description(base: str, override: str | None, append: str | None) -> str:
@@ -393,6 +394,8 @@ class ToolRegistry:
         if override and override.timeout is not None:
             timeout = override.timeout
 
+        eff_mode = override.mode if (override and override.mode is not None) else tool.mode
+
         model_schema = _build_model_schema(tool.input_schema, eff_defaults)
         return ResolvedTool(
             tool=tool,
@@ -401,6 +404,7 @@ class ToolRegistry:
             effective_defaults_meta=eff_meta,
             effective_timeout=timeout,
             model_schema=model_schema,
+            effective_mode=eff_mode,
         )
 
     def build_model_tools(
@@ -413,8 +417,9 @@ class ToolRegistry:
         dynamic_map: dict[tuple[str, str], ResolvedTool] = {}
 
         for key, rtool in resolved_tools.items():
-            if rtool.tool.mode == "direct":
+            if rtool.effective_mode == "direct":
                 dname = rtool.tool.direct_name
+                _validate_direct_name(dname)
                 if dname in direct_map:
                     raise ConfigError(f"Ambiguous direct tool mapping for '{dname}'")
                 direct_map[dname] = rtool

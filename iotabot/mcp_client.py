@@ -238,6 +238,8 @@ class _ManagedMCPConnection:
             ) -> str:
                 return await self._call_tool(_tool_name, args)
 
+            tool_mode = override.mode if (override and override.mode is not None) else eff_mode
+
             reg_tools.append(
                 RegisteredTool(
                     source=self.name,
@@ -246,7 +248,7 @@ class _ManagedMCPConnection:
                     input_schema=schema,
                     handler=_handler,
                     scope=ToolScope.GLOBAL_MCP,
-                    mode=eff_mode,
+                    mode=tool_mode,
                     public=self.server_cfg.public,
                     source_timeout=self.server_cfg.timeout,
                     tool_timeout=override.timeout if override else None,

@@ -2,7 +2,8 @@ import asyncio
 import pytest
 
 from iotabot.config import load_config_from_dict
-from iotabot.errors import ToolError
+from iotabot.errors import ConfigError, ToolError
+from iotabot.mcp_client import _ManagedMCPConnection
 from iotabot.tools import (
     RegisteredTool,
     ToolCallContext,
@@ -234,3 +235,96 @@ async def test_non_public_plugin_tools_require_include_and_conversation_filters_
     # Channel include whitelist still gates everything: conversation include cannot bypass it.
     assert set(reg.resolve_for_caller("strict", interaction=family)) == {("pub", "open")}
     assert set(reg.resolve_for_caller("strict")) == {("pub", "open")}
+
+
+async def test_per_tool_mode_override_global_and_channel():
+    raw = {
+        "providers": {"p": {"base_url": "http://x"}},
+        "agent": {"model": "p/m"},
+        "mcp": {
+            "mode": "dynamic",
+            "servers": {
+                "gh": {
+                    "transport": "http",
+                    "url": "http://mcp.local",
+                    "tools": {
+                        "list_issues": {"mode": "direct"},
+                    },
+                }
+            },
+        },
+        "channels": {
+            "default_ch": {"type": "api", "api_keys": ["k1"]},
+            "override_ch": {
+                "type": "api",
+                "api_keys": ["k2"],
+                "tools": {
+                    "gh.get_issue": {"mode": "direct"},
+                    "gh.list_issues": {"mode": "dynamic"},
+                },
+            },
+            "strict_ch": {
+                "type": "api",
+                "api_keys": ["k3"],
+                "include": ["gh.list_issues"],
+                "tools": {
+                    # Must not grant access to an unauthorized tool
+                    "gh.get_issue": {"mode": "direct"},
+                },
+            },
+        },
+    }
+    cfg = load_config_from_dict(raw, env={})
+    reg = ToolRegistry(cfg)
+    reg.register_source("gh", owner="mcp:gh", description="GitHub MCP")
+
+    class _FakeMCPTool:
+        def __init__(self, name: str, description: str) -> None:
+            self.name = name
+            self.description = description
+            self.inputSchema = {"type": "object", "properties": {}}
+
+    class _FakeSession:
+        async def list_tools(self):
+            class _Resp:
+                tools = [
+                    _FakeMCPTool("list_issues", "List issues"),
+                    _FakeMCPTool("get_issue", "Get issue"),
+                ]
+
+            return _Resp()
+
+    conn = _ManagedMCPConnection("gh", cfg.mcp.servers["gh"], cfg, reg)
+    await conn._discover_and_register_tools(_FakeSession())  # type: ignore[arg-type]
+
+    # Global per-tool override: gh.list_issues is direct, gh.get_issue stays dynamic
+    _, direct_def, dyn_def = reg.build_model_tools(reg.resolve_for_caller("default_ch"))
+    assert set(direct_def.keys()) == {"gh__list_issues"}
+    assert set(dyn_def.keys()) == {("gh", "get_issue")}
+
+    # Channel per-tool override flips both directions for override_ch only
+    _, direct_ov, dyn_ov = reg.build_model_tools(reg.resolve_for_caller("override_ch"))
+    assert set(direct_ov.keys()) == {"gh__get_issue"}
+    assert set(dyn_ov.keys()) == {("gh", "list_issues")}
+
+    # Tool override never grants access to excluded/unincluded tools
+    _, direct_st, dyn_st = reg.build_model_tools(reg.resolve_for_caller("strict_ch"))
+    assert set(direct_st.keys()) == {"gh__list_issues"}
+    assert dyn_st == {}
+
+    # Invalid mode fails config validation
+    bad_raw = {
+        "providers": {"p": {"base_url": "http://x"}},
+        "agent": {"model": "p/m"},
+        "mcp": {
+            "servers": {
+                "gh": {
+                    "transport": "http",
+                    "url": "http://mcp.local",
+                    "tools": {"list_issues": {"mode": "invalid"}},
+                }
+            }
+        },
+    }
+    with pytest.raises(ConfigError):
+        load_config_from_dict(bad_raw, env={})

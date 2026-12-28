@@ -337,6 +337,7 @@ class StorageConfig(BaseModel):
 
 
 class ToolOverrideConfig(BaseModel):
+    mode: Literal["direct", "dynamic"] | None = None
     description: str | None = None
     description_append: str | None = None
     timeout: float | None = None
